@@ -1,0 +1,44 @@
+{
+  "name": "dsh-llm-gateway",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Expose the models already registered in DeepSeek Harness as one local OpenAI-compatible endpoint, for Codex / cc-switch / any OpenAI SDK.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "openai",
+    "openai-compatible",
+    "gateway",
+    "codex",
+    "cc-switch"
+  ],
+  "scripts": {
+    "test": "node test.mjs",
+    "test:protocol": "node test.mjs --no-gen"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,34 @@
+# Register the gateway plugin. Every value below is a default — override any of
+# them under the same `config:` key in your profile's own cordis.patch.yml.
+- insert:
+    - id: local-llm-gateway
+      name: 'dsh-llm-gateway'
+      config:
+        # Bind to loopback only. Do not change this unless you really know why.
+        host: '127.0.0.1'
+        port: 8394
+        # Every request must send `Authorization: Bearer <this value>`.
+        # Set to '' to disable auth — not recommended on a shared machine.
+        apiKey: 'local-gateway-key'
+        # Model ids are exposed as `<groupPrefix>/<provider>/<model>`,
+        # e.g. dsh/workbuddy/deepseek-v4.1-flash.
+        groupPrefix: 'dsh'
+        # Only expose models from these providers. [] = every provider.
+        # Format is the provider id as returned by GET /v1/models' `owned_by`.
+        allowProviders: []
+        # Narrow further by exact `<provider>/<model>`. [] = no extra narrowing.
+        allowModels: []
+        # Reasoning effort when the client does not send one:
+        #   ''        = leave it to the upstream's own default
+        #   'highest' = use the last (highest) rung of that model's effort ladder
+        # An explicit but invalid effort also falls back to 'highest'.
+        defaultReasoningEffort: ''
+        # Models exempt from 'highest', as `<provider>/<model>` or bare `<model>`.
+        # Use for cheap tiers that exist precisely to cost less, or for models
+        # whose upstream default is "thinking off" and where raising it would
+        # noticeably increase token usage and latency.
+        reasoningEffortExclude: []
+        # Max accepted request body, in bytes. 256 MiB.
+        maxBodyBytes: 268435456
+        # Model catalog cache TTL in ms.
+        modelCacheMs: 30000

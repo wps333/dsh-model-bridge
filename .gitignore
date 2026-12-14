@@ -1,0 +1,17 @@
+# dependencies
+node_modules/
+
+# local runtime artifacts
+*.log
+.model-baseline.json
+
+# editor / OS noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# npm
+*.tgz
+npm-debug.log*

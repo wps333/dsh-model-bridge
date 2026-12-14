@@ -1,0 +1,1129 @@
+/**
+ * dsh-llm-gateway — 把 DSH 里已注册的模型暴露成本机 OpenAI 兼容端点。
+ *
+ * 设计要点（都是从 DSH 的实际 API 形状推出来的，不是猜的）：
+ *
+ *   · 所有模型调用走 ctx.llm.stream({ provider, model, messages, system, tools, ... })。
+ *     本插件从不直接连上游，凭据、重试、token 计量都留在 DSH 里。
+ *   · 自己起一个 node:http 服务，而不是用 ctx.webServer.register：
+ *     后者是给浏览器壳用的（带 connection/trust 层、SPA 回退），
+ *     Codex 这种 CLI 客户端不需要那些，自己起服务边界更干净。
+ *   · 只 inject ['llm']。attachments 是可选的（图片落盘），用 ctx.get 探测。
+ */
+
+import http from 'node:http';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+export const name = 'dsh-llm-gateway';
+export const inject = ['llm'];
+
+/** 默认配置。写错的字段会被静默忽略，所以启动日志会打一遍生效值。 */
+const DEFAULTS = {
+  host: '127.0.0.1',
+  port: 8394,
+  apiKey: '',
+  groupPrefix: 'dsh',
+  allowProviders: [],
+  allowModels: [],
+  maxBodyBytes: 256 * 1024 * 1024,
+  modelCacheMs: 30_000,
+  // 客户端没传 reasoning_effort 时怎么办：
+  //   ''        = 不设（沿用上游自己的默认档，各 provider 不一样）
+  //   'highest' = 设成该模型档位表里的最后一档
+  defaultReasoningEffort: '',
+  // 上面 'highest' 的排除名单，格式 <provider>/<model>。
+  // 用来放过那些「默认关思考」或「专门为省钱而存在」的模型。
+  reasoningEffortExclude: [],
+};
+
+const SSE_HEADERS = Object.freeze({
+  'content-type': 'text/event-stream; charset=utf-8',
+  'cache-control': 'no-cache, no-transform',
+  connection: 'keep-alive',
+  // 有些反向代理会缓冲 SSE，这个头让它们别缓冲。
+  'x-accel-buffering': 'no',
+});
+
+/* ------------------------------------------------------------------ *
+ * 日志
+ * ------------------------------------------------------------------ */
+
+function makeLog() {
+  // 桌面端 stderr 不落文件，写固定路径便于排障；失败不影响主流程。
+  const file = join(homedir(), '.dsh', 'dsh-llm-gateway.log');
+  return (message) => {
+    try {
+      appendFileSync(file, `[${new Date().toISOString()}] ${message}\n`);
+    } catch { /* 日志失败不影响主流程 */ }
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * 配置
+ * ------------------------------------------------------------------ */
+
+function normalizeConfig(raw) {
+  const merged = { ...DEFAULTS, ...(raw !== null && typeof raw === 'object' ? raw : {}) };
+  return {
+    host: typeof merged.host === 'string' && merged.host !== '' ? merged.host : DEFAULTS.host,
+    port: Number.isSafeInteger(merged.port) && merged.port > 0 && merged.port < 65_536 ? merged.port : DEFAULTS.port,
+    apiKey: typeof merged.apiKey === 'string' ? merged.apiKey : '',
+    groupPrefix: typeof merged.groupPrefix === 'string' && merged.groupPrefix !== ''
+      ? merged.groupPrefix
+      : DEFAULTS.groupPrefix,
+    allowProviders: Array.isArray(merged.allowProviders)
+      ? merged.allowProviders.filter((entry) => typeof entry === 'string' && entry !== '')
+      : [],
+    allowModels: Array.isArray(merged.allowModels)
+      ? merged.allowModels.filter((entry) => typeof entry === 'string' && entry !== '')
+      : [],
+    maxBodyBytes: Number.isSafeInteger(merged.maxBodyBytes) && merged.maxBodyBytes > 0
+      ? merged.maxBodyBytes
+      : DEFAULTS.maxBodyBytes,
+    modelCacheMs: Number.isSafeInteger(merged.modelCacheMs) && merged.modelCacheMs >= 0
+      ? merged.modelCacheMs
+      : DEFAULTS.modelCacheMs,
+    defaultReasoningEffort: merged.defaultReasoningEffort === 'highest' ? 'highest' : '',
+    reasoningEffortExclude: Array.isArray(merged.reasoningEffortExclude)
+      ? merged.reasoningEffortExclude.filter((entry) => typeof entry === 'string' && entry !== '')
+      : [],
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * 错误
+ * ------------------------------------------------------------------ */
+
+class HttpError extends Error {
+  constructor(status, message, type = 'invalid_request_error', headers = undefined) {
+    super(message);
+    this.status = status;
+    this.type = type;
+    this.headers = headers;
+  }
+}
+
+/**
+ * 确定性失败不该被客户端重试。`x-should-retry: false` 不是标准头，
+ * 但 OpenAI SDK 的 shouldRetry 与 pi-ai 的 isRetryableProviderError 都认。
+ * 没有它时，429/413 会被按状态码无条件重试，白烧几轮请求。
+ */
+const NO_RETRY_HEADERS = Object.freeze({ 'x-should-retry': 'false', 'retry-after': '0' });
+
+/* ------------------------------------------------------------------ *
+ * 消息转换：OpenAI wire 形状 → DSH Message
+ * ------------------------------------------------------------------ */
+
+const newId = () => randomUUID();
+
+function textBlock(text) {
+  return { type: 'text', text: typeof text === 'string' ? text : String(text ?? '') };
+}
+
+/** 取出 wire content 里所有文本；非数组按字符串处理。 */
+function contentToText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part;
+      if (part !== null && typeof part === 'object' && typeof part.text === 'string') return part.text;
+      return '';
+    })
+    .join('');
+}
+
+function contentToBlocks(content) {
+  const text = contentToText(content);
+  return text === '' ? [] : [textBlock(text)];
+}
+
+/**
+ * 把 assistant 的 tool_calls 折进同一条消息的 tool-call 块。
+ *
+ * 为什么必须合在同一条消息里：DSH 的适配器要求 tool-call 与其结果紧邻，
+ * 分开写会让上游报「tool result has no matching call」。
+ */
+function assistantToDsh(raw, source) {
+  const blocks = contentToBlocks(raw.content);
+  for (const call of Array.isArray(raw.tool_calls) ? raw.tool_calls : []) {
+    const fn = call?.function;
+    if (fn === null || fn === undefined) continue;
+    blocks.push({
+      type: 'tool-call',
+      id: typeof call.id === 'string' && call.id !== '' ? call.id : newId(),
+      name: typeof fn.name === 'string' ? fn.name : '',
+      // DSH 的 tool-call.arguments 是 JSON 字符串，不是对象。
+      arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
+    });
+  }
+  return {
+    id: newId(),
+    role: 'assistant',
+    content: blocks,
+    source: { kind: 'model', provider: source.provider, model: source.model },
+  };
+}
+
+/**
+ * OpenAI Chat Completions 的 messages → DSH messages。
+ * system/developer 合并成一条 system 提示词（DSH 的 options.system）。
+ */
+export function chatMessagesToDsh(rawMessages, source) {
+  const messages = [];
+  const systemParts = [];
+  for (const raw of Array.isArray(rawMessages) ? rawMessages : []) {
+    if (raw === null || typeof raw !== 'object') continue;
+    switch (raw.role) {
+      case 'system':
+      case 'developer':
+        systemParts.push(contentToText(raw.content));
+        break;
+      case 'assistant':
+        messages.push(assistantToDsh(raw, source));
+        break;
+      case 'tool': {
+        const callId = raw.tool_call_id ?? raw.call_id ?? newId();
+        messages.push({
+          id: newId(),
+          role: 'tool',
+          content: [textBlock(contentToText(raw.content) || '(no output)')],
+          source: { kind: 'tool', callId },
+          toolCallId: callId,
+        });
+        break;
+      }
+      default:
+        messages.push({
+          id: newId(),
+          role: 'user',
+          content: contentToBlocks(raw.content),
+          source: { kind: 'user' },
+        });
+        break;
+    }
+  }
+  return { messages, system: systemParts.filter((part) => part !== '').join('\n\n') };
+}
+
+/**
+ * Responses API 的 input → Chat 形状的 messages，再交给上面那个函数。
+ *
+ * Responses 把一轮 assistant 输出拆成多个 item：
+ *   {type:'message', role:'assistant', content:[...]}
+ *   {type:'function_call', call_id, name, arguments}
+ *   {type:'function_call_output', call_id, output}
+ * function_call 必须与同一轮的 assistant 文本合成一条消息，否则上游看到
+ * 一个没有对应调用的 tool result。
+ */
+export function responsesInputToChat(input, instructions) {
+  const messages = [];
+  if (typeof instructions === 'string' && instructions !== '') {
+    messages.push({ role: 'system', content: instructions });
+  }
+  if (typeof input === 'string') {
+    messages.push({ role: 'user', content: input });
+    return messages;
+  }
+  const items = Array.isArray(input) ? input : [];
+
+  /** 当前这条 assistant 消息还没闭合时，把 function_call 挂上去。 */
+  let openAssistant = null;
+
+  for (const item of items) {
+    if (item === null || typeof item !== 'object') continue;
+    const type = item.type ?? (item.role !== undefined ? 'message' : undefined);
+
+    if (type === 'message' || (type === undefined && item.role !== undefined)) {
+      const role = item.role ?? 'user';
+      const text = contentToText(item.content);
+      if (role === 'assistant') {
+        openAssistant = { role: 'assistant', content: text, tool_calls: [] };
+        messages.push(openAssistant);
+      } else {
+        messages.push({ role: role === 'developer' ? 'system' : role, content: text });
+        openAssistant = null;
+      }
+      continue;
+    }
+
+    if (type === 'function_call') {
+      if (openAssistant === null) {
+        // 没有前置文本也要造一条 assistant，否则工具调用无处安放。
+        openAssistant = { role: 'assistant', content: '', tool_calls: [] };
+        messages.push(openAssistant);
+      }
+      openAssistant.tool_calls.push({
+        id: item.call_id ?? item.id ?? newId(),
+        type: 'function',
+        function: {
+          name: item.name ?? '',
+          arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}),
+        },
+      });
+      continue;
+    }
+
+    if (type === 'function_call_output') {
+      messages.push({
+        role: 'tool',
+        tool_call_id: item.call_id ?? item.id ?? newId(),
+        content: typeof item.output === 'string' ? item.output : contentToText(item.output),
+      });
+      openAssistant = null;
+      continue;
+    }
+
+    // reasoning 等其它 item 丢弃：上游推理是加密私有载荷，不能回放。
+  }
+
+  return messages;
+}
+
+/** OpenAI tools → DSH tools。只认 function 形式。 */
+export function toolsToDsh(tools) {
+  if (!Array.isArray(tools)) return undefined;
+  const out = [];
+  for (const tool of tools) {
+    if (tool === null || typeof tool !== 'object') continue;
+    if (tool.type !== undefined && tool.type !== 'function') continue;
+    const fn = tool.function ?? tool;
+    if (typeof fn?.name !== 'string' || fn.name === '') continue;
+    out.push({
+      name: fn.name,
+      description: typeof fn.description === 'string' ? fn.description : '',
+      parameters: fn.parameters !== null && typeof fn.parameters === 'object'
+        ? fn.parameters
+        : { type: 'object', properties: {} },
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/* ------------------------------------------------------------------ *
+ * 流累积：DSH StreamChunk → wire 结果
+ * ------------------------------------------------------------------ */
+
+export async function collectStream(stream) {
+  const result = { text: '', reasoning: '', toolCalls: new Map(), usage: undefined, finish: undefined };
+  for await (const chunk of stream) {
+    if (chunk === null || typeof chunk !== 'object') continue;
+    switch (chunk.type) {
+      case 'text-delta':
+        if (typeof chunk.text === 'string') result.text += chunk.text;
+        break;
+      case 'reasoning-delta':
+        if (typeof chunk.text === 'string') result.reasoning += chunk.text;
+        break;
+      case 'tool-call-delta': {
+        const id = chunk.id ?? newId();
+        const call = result.toolCalls.get(id)
+          ?? { id, type: 'function', function: { name: '', arguments: '' } };
+        if (typeof chunk.name === 'string' && chunk.name !== '') call.function.name = chunk.name;
+        if (typeof chunk.argumentsDelta === 'string') call.function.arguments += chunk.argumentsDelta;
+        result.toolCalls.set(id, call);
+        break;
+      }
+      case 'block-end': {
+        const block = chunk.block;
+        if (block !== null && typeof block === 'object' && block.type === 'tool-call') {
+          const id = block.id ?? newId();
+          result.toolCalls.set(id, {
+            id,
+            type: 'function',
+            function: {
+              name: typeof block.name === 'string' ? block.name : '',
+              arguments: typeof block.arguments === 'string'
+                ? block.arguments
+                : JSON.stringify(block.arguments ?? {}),
+            },
+          });
+        }
+        break;
+      }
+      case 'usage':
+        result.usage = chunk.usage;
+        break;
+      case 'finish':
+        result.finish = chunk.reason;
+        break;
+      default:
+        break;
+    }
+  }
+  result.toolCalls = [...result.toolCalls.values()];
+  return result;
+}
+
+/** DSH usage → OpenAI usage。缓存命中两个字段名都写，客户端才不会显示成 0。 */
+function usageToOpenAI(usage) {
+  if (usage === null || typeof usage !== 'object') return undefined;
+  const input = usage.inputTokens ?? 0;
+  const output = usage.outputTokens ?? 0;
+  const cached = usage.cacheReadTokens;
+  return {
+    prompt_tokens: input,
+    completion_tokens: output,
+    total_tokens: usage.totalTokens ?? input + output,
+    ...(typeof cached === 'number' ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
+    ...(typeof usage.reasoningTokens === 'number'
+      ? { completion_tokens_details: { reasoning_tokens: usage.reasoningTokens } }
+      : {}),
+  };
+}
+
+/**
+ * DSH usage → Responses API usage。
+ *
+ * Responses 的字段名与 Chat 不同：`input_tokens` / `output_tokens`，
+ * 缓存走 `input_tokens_details.cached_tokens`。用 Chat 的
+ * `prompt_tokens` 会让严格校验字段的客户端读不到用量。
+ */
+function responsesUsageFrom(usage) {
+  if (usage === null || typeof usage !== 'object') {
+    return { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+  }
+  const input = usage.inputTokens ?? 0;
+  const output = usage.outputTokens ?? 0;
+  const cached = usage.cacheReadTokens;
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    total_tokens: usage.totalTokens ?? input + output,
+    ...(typeof cached === 'number' ? { input_tokens_details: { cached_tokens: cached } } : {}),
+    ...(typeof usage.reasoningTokens === 'number'
+      ? { output_tokens_details: { reasoning_tokens: usage.reasoningTokens } }
+      : {}),
+  };
+}
+
+/**
+ * finish.reason → 失败描述。上游失败必须让客户端看见，
+ * 不能伪装成「成功但内容为空」。
+ */
+/** 正常收尾的 finish kind。注意是 `tool-calls`（连字符），不是 `tool_calls`。 */
+const OK_FINISH_KINDS = new Set(['stop', 'tool-calls', 'max-tokens']);
+
+function failureOf(reason) {
+  if (reason === undefined || reason === null) return undefined;
+  if (OK_FINISH_KINDS.has(reason.kind)) return undefined;
+  const failure = reason.failure;
+  return {
+    code: typeof failure?.code === 'string' ? failure.code : String(reason.kind ?? 'error'),
+    message: typeof failure?.message === 'string' && failure.message !== ''
+      ? failure.message
+      : `upstream ${reason.kind ?? 'failed'}`,
+  };
+}
+
+function finishReasonOf(collected) {
+  const reason = collected.finish;
+  if (reason?.kind === 'max-tokens') return 'length';
+  if (reason?.kind === 'tool-calls' || collected.toolCalls.length > 0) return 'tool_calls';
+  return 'stop';
+}
+
+/* ------------------------------------------------------------------ *
+ * HTTP 辅助
+ * ------------------------------------------------------------------ */
+
+function sendJson(res, status, payload, extraHeaders = undefined) {
+  const text = JSON.stringify(payload);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(text),
+    ...extraHeaders ?? {},
+  });
+  res.end(text);
+}
+
+function sendError(res, error) {
+  const status = error instanceof HttpError ? error.status : 500;
+  const type = error instanceof HttpError ? error.type : 'internal_error';
+  const message = error instanceof Error ? error.message : String(error);
+  sendJson(res, status, { error: { message, type, code: status } }, error instanceof HttpError ? error.headers : undefined);
+}
+
+async function readJsonBody(req, limitBytes) {
+  const declared = Number(req.headers['content-length'] ?? 0);
+  if (Number.isFinite(declared) && declared > limitBytes) {
+    throw new HttpError(413, `request body too large (limit ${limitBytes} bytes)`, 'invalid_request_error', NO_RETRY_HEADERS);
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > limitBytes) {
+      throw new HttpError(413, `request body too large (limit ${limitBytes} bytes)`, 'invalid_request_error', NO_RETRY_HEADERS);
+    }
+    chunks.push(chunk);
+  }
+  if (total === 0) throw new HttpError(400, 'empty request body');
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'request body is not valid JSON');
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 插件
+ * ------------------------------------------------------------------ */
+
+export function apply(ctx, rawConfig) {
+  const config = normalizeConfig(rawConfig);
+  const log = makeLog();
+
+  const allowedHosts = new Set([
+    `127.0.0.1:${config.port}`,
+    `localhost:${config.port}`,
+    `[::1]:${config.port}`,
+  ]);
+
+  /* -------------------------- 认证 -------------------------- */
+
+  function authorized(req) {
+    if (config.apiKey === '') return true;
+    const header = req.headers.authorization ?? '';
+    if (!header.startsWith('Bearer ')) return false;
+    const presented = Buffer.from(header.slice('Bearer '.length), 'utf8');
+    const expected = Buffer.from(config.apiKey, 'utf8');
+    if (presented.length !== expected.length) return false;
+    // 定长比较：字符串 === 会在第一个不同的字节提前返回，是可测的时间侧信道。
+    return timingSafeEqual(presented, expected);
+  }
+
+  function hostAllowed(req) {
+    const host = (req.headers.host ?? '').toLowerCase();
+    // 空 Host 只可能来自非常规客户端；有 apiKey 时已由认证把关，放行。
+    if (host === '') return true;
+    return allowedHosts.has(host);
+  }
+
+  /* -------------------------- 模型目录 -------------------------- */
+
+  let catalog = [];
+  let catalogAt = 0;
+  let catalogInflight = null;
+
+  async function loadCatalog() {
+    const allProviders = ctx.llm.listProviders()
+      .map((entry) => (typeof entry === 'string' ? entry : entry?.id))
+      .filter((id) => typeof id === 'string' && id !== '');
+
+    // allowProviders 先按 provider 过滤，避免去枚举用不上的通道。
+    const providerFilter = new Set(config.allowProviders);
+    const providers = providerFilter.size === 0
+      ? allProviders
+      : allProviders.filter((id) => providerFilter.has(id));
+
+    const allow = new Set(config.allowModels);
+    const entries = [];
+    for (const provider of providers) {
+      let models;
+      try {
+        models = await ctx.llm.listModels(provider);
+      } catch (error) {
+        log(`listModels(${provider}) failed: ${String(error)}`);
+        continue;
+      }
+      for (const model of models ?? []) {
+        if (model === null || typeof model !== 'object') continue;
+        const id = typeof model.id === 'string' ? model.id : '';
+        if (id === '') continue;
+        if (allow.size > 0 && !allow.has(`${provider}/${id}`)) continue;
+
+        let detail = model;
+        try {
+          detail = await ctx.llm.resolveModelInfo(provider, id);
+        } catch { /* 拿不到详情就退回 listModels 给的信息 */ }
+
+        entries.push({
+          provider,
+          model: id,
+          // wireId 必须带上 provider：同一个模型 id 会同时出现在多个 provider 下
+          // （例如 deepseek-v4.1-flash 同时在 workbuddy 和 workbuddy-global），
+          // 只用 groupPrefix/model 会撞名，导致那条模型解析时变 ambiguous。
+          wireId: `${config.groupPrefix}/${provider}/${id}`,
+          name: detail?.name ?? model.name ?? id,
+          contextWindow: detail?.context?.contextWindow,
+          maxTokens: detail?.defaultMaxTokens,
+          efforts: Array.isArray(detail?.reasoning?.efforts)
+            ? detail.reasoning.efforts
+              .map((e) => (typeof e === 'string' ? e : e?.id))
+              .filter((x) => typeof x === 'string' && x !== '')
+            : [],
+          defaultEffort: detail?.reasoning?.defaultEffort,
+        });
+      }
+    }
+    catalog = entries;
+    catalogAt = Date.now();
+    log(`模型目录已刷新：${entries.length} 个（${entries.map((e) => e.wireId).join(', ')}）`);
+    return entries;
+  }
+
+  function getCatalog() {
+    if (catalogInflight !== null) return catalogInflight;
+    if (catalogAt !== 0 && Date.now() - catalogAt < config.modelCacheMs) return Promise.resolve(catalog);
+    catalogInflight = loadCatalog().finally(() => { catalogInflight = null; });
+    return catalogInflight;
+  }
+
+  /**
+   * 按客户端给的 id 找模型。接受三种写法，从最精确到最宽松：
+   *
+   *   1. `<prefix>/<provider>/<model>`  —— 唯一，推荐
+   *   2. `<provider>/<model>`           —— 也唯一
+   *   3. `<prefix>/<model>` 或裸 `<model>` —— 只在全表唯一时才接受
+   *
+   * 第 3 种是为了兼容「只知道模型名」的客户端；一旦重名就明确报错并给出
+   * 两种精确写法，而不是猜一个。
+   */
+  async function resolveModel(wireId) {
+    if (typeof wireId !== 'string' || wireId === '') {
+      throw new HttpError(400, 'model is required');
+    }
+    const entries = await getCatalog();
+    const prefix = config.groupPrefix;
+
+    const attempts = [
+      (entry) => entry.wireId === wireId,
+      (entry) => `${entry.provider}/${entry.model}` === wireId,
+      (entry) => entry.wireId === `${prefix}/${wireId}`,
+      (entry) => entry.model === wireId,
+    ];
+
+    for (const matches of attempts) {
+      const hits = entries.filter(matches);
+      if (hits.length === 1) return hits[0];
+      if (hits.length > 1) {
+        const options = hits.map((entry) => entry.wireId).join(', ');
+        throw new HttpError(
+          400,
+          `ambiguous model "${wireId}";它出现在多个 provider 下，请用完整写法之一：${options}`,
+        );
+      }
+    }
+
+    throw new HttpError(404, `unknown model "${wireId}"; GET /v1/models lists the available ids`);
+  }
+
+  /* -------------------------- 请求构造 -------------------------- */
+
+  /**
+   * 「最高档」的取值与约束，两个场景共用：
+   *   1. 客户端没传档位；
+   *   2. 客户端传了，但传的是该模型档位表里没有的无效值。
+   *
+   * 档位表由各 provider 的 adapter 声明，数组顺序就是从低到高
+   * （`off, minimal, low, medium, high, xhigh, max`），所以最后一档就是该模型能到的最高档。
+   * 只在 defaultReasoningEffort === 'highest' 时生效，且跳过排除名单。
+   *
+   * 返回 undefined 表示「什么都不设」，让上游用它自己的默认值 —— 这与「设成默认档」
+   * 不同：豆包这类上游的默认是 off，而不是它档位表里的 default。
+   */
+  function defaultEffortFor(route) {
+    if (config.defaultReasoningEffort !== 'highest') return undefined;
+    if (route.efforts.length === 0) return undefined;
+    // 排除名单按 <provider>/<model> 精确匹配；也允许只写 model 名，
+    // 因为同一个模型名会出现在多个 provider 下，那种情况多半是整体想放过。
+    if (config.reasoningEffortExclude.includes(`${route.provider}/${route.model}`)) return undefined;
+    if (config.reasoningEffortExclude.includes(route.model)) return undefined;
+    return route.efforts[route.efforts.length - 1];
+  }
+
+  function buildOptions(route, body, messages, system) {
+    const options = {
+      provider: route.provider,
+      model: route.model,
+      messages,
+      ...(system === '' ? {} : { system }),
+      ...(typeof body.max_tokens === 'number' ? { maxTokens: body.max_tokens } : {}),
+      ...(typeof body.max_output_tokens === 'number' ? { maxTokens: body.max_output_tokens } : {}),
+      ...(typeof body.temperature === 'number' ? { temperature: body.temperature } : {}),
+      ...(Array.isArray(body.stop) ? { stop: body.stop } : {}),
+    };
+    // 推理档位：只接受该模型自己声明的档位。
+    //   · 传了合法值        → 用它
+    //   · 传了不合法的值    → 回落到「最高档」（同样遵守排除名单；若该模型被排除，
+    //                        则退回老行为：不设，让上游用它自己的默认）
+    //   · 根本没传          → 用「最高档」（同上，受排除名单约束）
+    // 这样客户端把档位写成 MAX / medium 之类的无效值时，至少还能拿到该模型的最强推理，
+    // 而不是悄悄退回上游默认（豆包那类上游默认是 off，等于不思考）。
+    const requested = typeof body.reasoning_effort === 'string' && body.reasoning_effort !== ''
+      ? body.reasoning_effort
+      : (typeof body.reasoning?.effort === 'string' ? body.reasoning.effort : undefined);
+    const requestedValid = requested !== undefined && route.efforts.includes(requested);
+    if (requestedValid) {
+      options.reasoningEffort = requested;
+    } else {
+      const fallback = defaultEffortFor(route);
+      if (fallback !== undefined) options.reasoningEffort = fallback;
+    }
+    const tools = toolsToDsh(body.tools);
+    if (tools !== undefined) options.tools = tools;
+    return options;
+  }
+
+  /* -------------------------- Endpoint: /v1/models -------------------------- */
+
+  async function handleModels(res) {
+    const entries = await getCatalog();
+    sendJson(res, 200, {
+      object: 'list',
+      data: entries.map((entry) => ({
+        id: entry.wireId,
+        object: 'model',
+        created: 0,
+        owned_by: entry.provider,
+        name: entry.name,
+        ...(entry.contextWindow === undefined ? {} : { context_length: entry.contextWindow }),
+        ...(entry.maxTokens === undefined ? {} : { max_output_tokens: entry.maxTokens }),
+        ...(entry.efforts.length === 0 ? {} : {
+          reasoning_supported_efforts: entry.efforts,
+          ...(entry.defaultEffort === undefined ? {} : { reasoning_default_effort: entry.defaultEffort }),
+        }),
+      })),
+    });
+  }
+
+  /* -------------------------- Endpoint: /v1/chat/completions -------------------------- */
+
+  async function handleChatCompletions(req, res, body) {
+    const route = await resolveModel(body.model);
+    const { messages, system } = chatMessagesToDsh(body.messages, {
+      provider: route.provider,
+      model: route.model,
+    });
+    if (messages.length === 0) throw new HttpError(400, 'messages must contain at least one entry');
+    const options = buildOptions(route, body, messages, system);
+    const stream = body.stream === true;
+    const id = `chatcmpl-${newId().replaceAll('-', '').slice(0, 24)}`;
+    const created = Math.floor(Date.now() / 1000);
+
+    if (!stream) {
+      const collected = await collectStream(ctx.llm.stream(options));
+      const failure = failureOf(collected.finish);
+      if (failure !== undefined) {
+        throw new HttpError(502, `${failure.message} (${failure.code})`, 'upstream_error', NO_RETRY_HEADERS);
+      }
+      sendJson(res, 200, {
+        id,
+        object: 'chat.completion',
+        created,
+        model: route.wireId,
+        choices: [{
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: collected.text === '' ? null : collected.text,
+            ...(collected.toolCalls.length === 0 ? {} : {
+              tool_calls: collected.toolCalls.map((call) => ({
+                id: call.id,
+                type: 'function',
+                function: {
+                  name: call.function.name,
+                  arguments: call.function.arguments === '' ? '{}' : call.function.arguments,
+                },
+              })),
+            }),
+          },
+          finish_reason: finishReasonOf(collected),
+        }],
+        usage: usageToOpenAI(collected.usage) ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      });
+      return;
+    }
+
+    // ---- 流式 ----
+    res.writeHead(200, SSE_HEADERS);
+    const write = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    const base = { id, object: 'chat.completion.chunk', created, model: route.wireId };
+    write({ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] });
+
+    let finish = undefined;
+    let sawToolCall = false;
+    // OpenAI 协议里 tool_calls[].index 是区分不同调用的键；并行调用时必须各给一个。
+    const toolCallIndexes = new Map();
+    const usage = { input: 0, output: 0, cached: undefined, total: undefined };
+
+    for await (const chunk of ctx.llm.stream(options)) {
+      if (chunk === null || typeof chunk !== 'object') continue;
+      switch (chunk.type) {
+        case 'text-delta':
+          if (typeof chunk.text === 'string' && chunk.text !== '') {
+            write({ ...base, choices: [{ index: 0, delta: { content: chunk.text }, finish_reason: null }] });
+          }
+          break;
+        case 'tool-call-delta': {
+          sawToolCall = true;
+          // 每个 call id 一个稳定的 index。写死 0 会让并行工具调用在客户端
+          // 被合并成一个（OpenAI 协议里 index 就是区分不同 tool_call 的键）。
+          const callId = chunk.id ?? newId();
+          if (!toolCallIndexes.has(callId)) toolCallIndexes.set(callId, toolCallIndexes.size);
+          write({
+            ...base,
+            choices: [{
+              index: 0,
+              delta: {
+                tool_calls: [{
+                  index: toolCallIndexes.get(callId),
+                  id: callId,
+                  type: 'function',
+                  function: {
+                    ...(typeof chunk.name === 'string' && chunk.name !== '' ? { name: chunk.name } : {}),
+                    arguments: typeof chunk.argumentsDelta === 'string' ? chunk.argumentsDelta : '',
+                  },
+                }],
+              },
+              finish_reason: null,
+            }],
+          });
+          break;
+        }
+        case 'usage':
+          usage.input = chunk.usage?.inputTokens ?? 0;
+          usage.output = chunk.usage?.outputTokens ?? 0;
+          usage.cached = chunk.usage?.cacheReadTokens;
+          usage.total = chunk.usage?.totalTokens;
+          break;
+        case 'finish':
+          finish = chunk.reason;
+          break;
+        default:
+          break;
+      }
+    }
+
+    const failure = failureOf(finish);
+    if (failure !== undefined) {
+      // 流已经开始，无法改状态码；用错误事件告诉客户端。
+      write({ error: { message: `${failure.message} (${failure.code})`, type: 'upstream_error' } });
+      res.end();
+      return;
+    }
+
+    const reason = finish?.kind === 'max-tokens'
+      ? 'length'
+      : (finish?.kind === 'tool-calls' || sawToolCall ? 'tool_calls' : 'stop');
+    write({ ...base, choices: [{ index: 0, delta: {}, finish_reason: reason }] });
+    write({
+      ...base,
+      choices: [],
+      usage: {
+        prompt_tokens: usage.input,
+        completion_tokens: usage.output,
+        total_tokens: usage.total ?? usage.input + usage.output,
+        ...(typeof usage.cached === 'number' ? { prompt_tokens_details: { cached_tokens: usage.cached } } : {}),
+      },
+    });
+    res.write('data: [DONE]\n\n');
+    res.end();
+  }
+
+  /* -------------------------- Endpoint: /v1/responses -------------------------- */
+
+  function responsesShell(id, model, created, status, output, usage) {
+    return {
+      id,
+      object: 'response',
+      created_at: created,
+      status,
+      model,
+      output,
+      ...(usage === undefined ? {} : { usage }),
+      parallel_tool_calls: false,
+      tool_choice: 'auto',
+      tools: [],
+    };
+  }
+
+  async function handleResponses(req, res, body) {
+    const route = await resolveModel(body.model);
+    const chatMessages = responsesInputToChat(body.input, body.instructions);
+    const { messages, system } = chatMessagesToDsh(chatMessages, {
+      provider: route.provider,
+      model: route.model,
+    });
+    if (messages.length === 0) throw new HttpError(400, 'input must contain at least one entry');
+    const options = buildOptions(route, body, messages, system);
+    const stream = body.stream === true;
+    const responseIdValue = `resp_${newId().replaceAll('-', '').slice(0, 24)}`;
+    const created = Math.floor(Date.now() / 1000);
+
+    if (!stream) {
+      const collected = await collectStream(ctx.llm.stream(options));
+      const failure = failureOf(collected.finish);
+      if (failure !== undefined) {
+        throw new HttpError(502, `${failure.message} (${failure.code})`, 'upstream_error', NO_RETRY_HEADERS);
+      }
+      const output = [];
+      if (collected.text !== '') {
+        output.push({
+          type: 'message',
+          id: `msg_${newId().replaceAll('-', '').slice(0, 24)}`,
+          status: 'completed',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: collected.text, annotations: [] }],
+        });
+      }
+      for (const call of collected.toolCalls) {
+        output.push({
+          type: 'function_call',
+          id: `fc_${newId().replaceAll('-', '').slice(0, 24)}`,
+          status: 'completed',
+          call_id: call.id,
+          name: call.function.name,
+          arguments: call.function.arguments === '' ? '{}' : call.function.arguments,
+        });
+      }
+      sendJson(res, 200, responsesShell(
+        responseIdValue,
+        route.wireId,
+        created,
+        'completed',
+        output,
+        responsesUsageFrom(collected.usage),
+      ));
+      return;
+    }
+
+    // ---- 流式 ----
+    res.writeHead(200, SSE_HEADERS);
+    let sequence = 0;
+    const emit = (type, payload) => {
+      sequence += 1;
+      res.write(`event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: sequence, ...payload })}\n\n`);
+    };
+
+    emit('response.created', { response: responsesShell(responseIdValue, route.wireId, created, 'in_progress', []) });
+
+    const items = [];
+    let textItem;
+    let text = '';
+    let usage = {};
+    let finish;
+
+    const openText = () => {
+      if (textItem !== undefined) return;
+      textItem = { index: items.length, id: `msg_${newId().replaceAll('-', '').slice(0, 24)}` };
+      items.push({ type: 'message', id: textItem.id, status: 'in_progress', role: 'assistant', content: [] });
+      emit('response.output_item.added', { output_index: textItem.index, item: items[textItem.index] });
+      emit('response.content_part.added', {
+        item_id: textItem.id,
+        output_index: textItem.index,
+        content_index: 0,
+        part: { type: 'output_text', text: '', annotations: [] },
+      });
+    };
+
+    const toolItems = new Map();
+    const openTool = (callId, toolName) => {
+      let state = toolItems.get(callId);
+      if (state !== undefined) return state;
+      state = { index: items.length, id: `fc_${newId().replaceAll('-', '').slice(0, 24)}`, callId, name: toolName ?? '', args: '' };
+      toolItems.set(callId, state);
+      items.push({
+        type: 'function_call',
+        id: state.id,
+        status: 'in_progress',
+        call_id: state.callId,
+        name: state.name,
+        arguments: '',
+      });
+      emit('response.output_item.added', { output_index: state.index, item: items[state.index] });
+      return state;
+    };
+
+    for await (const chunk of ctx.llm.stream(options)) {
+      if (chunk === null || typeof chunk !== 'object') continue;
+      switch (chunk.type) {
+        case 'text-delta':
+          if (typeof chunk.text === 'string' && chunk.text !== '') {
+            openText();
+            text += chunk.text;
+            emit('response.output_text.delta', {
+              item_id: textItem.id,
+              output_index: textItem.index,
+              content_index: 0,
+              delta: chunk.text,
+            });
+          }
+          break;
+        case 'tool-call-delta': {
+          const callId = chunk.id ?? newId();
+          const state = openTool(callId, chunk.name);
+          if (typeof chunk.name === 'string' && chunk.name !== '' && state.name === '') {
+            state.name = chunk.name;
+            items[state.index].name = chunk.name;
+          }
+          if (typeof chunk.argumentsDelta === 'string' && chunk.argumentsDelta !== '') {
+            state.args += chunk.argumentsDelta;
+            emit('response.function_call_arguments.delta', {
+              item_id: state.id,
+              output_index: state.index,
+              delta: chunk.argumentsDelta,
+            });
+          }
+          break;
+        }
+        case 'block-end': {
+          const block = chunk.block;
+          if (block !== null && typeof block === 'object' && block.type === 'tool-call') {
+            const callId = block.id ?? newId();
+            const state = openTool(callId, block.name);
+            const args = typeof block.arguments === 'string'
+              ? block.arguments
+              : JSON.stringify(block.arguments ?? {});
+            if (typeof block.name === 'string' && block.name !== '') {
+              state.name = block.name;
+              items[state.index].name = block.name;
+            }
+            if (args !== state.args) {
+              state.args = args;
+              emit('response.function_call_arguments.delta', {
+                item_id: state.id,
+                output_index: state.index,
+                delta: args,
+              });
+            }
+          }
+          break;
+        }
+        case 'usage':
+          usage = chunk.usage ?? {};
+          break;
+        case 'finish':
+          finish = chunk.reason;
+          break;
+        default:
+          break;
+      }
+    }
+
+    if (textItem !== undefined) {
+      items[textItem.index].status = 'completed';
+      items[textItem.index].content = [{ type: 'output_text', text, annotations: [] }];
+      emit('response.output_text.done', {
+        item_id: textItem.id,
+        output_index: textItem.index,
+        content_index: 0,
+        text,
+      });
+      emit('response.output_item.done', { output_index: textItem.index, item: items[textItem.index] });
+    }
+    for (const state of toolItems.values()) {
+      items[state.index].status = 'completed';
+      items[state.index].arguments = state.args;
+      emit('response.function_call_arguments.done', {
+        item_id: state.id,
+        output_index: state.index,
+        arguments: state.args,
+      });
+      emit('response.output_item.done', { output_index: state.index, item: items[state.index] });
+    }
+
+    const failure = failureOf(finish);
+    if (failure !== undefined) {
+      emit('response.failed', {
+        response: {
+          ...responsesShell(responseIdValue, route.wireId, created, 'failed', items),
+          error: { code: failure.code, message: failure.message },
+        },
+      });
+      res.end();
+      return;
+    }
+
+    const inputTokens = usage.inputTokens ?? 0;
+    const outputTokens = usage.outputTokens ?? 0;
+    emit('response.completed', {
+      response: responsesShell(responseIdValue, route.wireId, created, 'completed', items, {
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        total_tokens: usage.totalTokens ?? inputTokens + outputTokens,
+        ...(typeof usage.cacheReadTokens === 'number'
+          ? { input_tokens_details: { cached_tokens: usage.cacheReadTokens } }
+          : {}),
+      }),
+    });
+    res.end();
+  }
+
+  /* -------------------------- 路由 -------------------------- */
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${config.host}:${config.port}`}`);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    void (async () => {
+      if (!hostAllowed(req)) {
+        throw new HttpError(421, `host "${req.headers.host ?? ''}" is not allowed`);
+      }
+      if (!authorized(req)) {
+        throw new HttpError(401, 'missing or invalid bearer token', 'authentication_error');
+      }
+
+      if (path === '/healthz') {
+        const entries = await getCatalog();
+        sendJson(res, 200, { ok: true, service: name, models: entries.length });
+        return;
+      }
+      if (path === '/v1/models') {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          throw new HttpError(405, `method ${req.method} not allowed`);
+        }
+        await handleModels(res);
+        return;
+      }
+      if (path === '/v1/chat/completions') {
+        if (req.method !== 'POST') throw new HttpError(405, `method ${req.method} not allowed`);
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        await handleChatCompletions(req, res, body);
+        return;
+      }
+      if (path === '/v1/responses') {
+        if (req.method !== 'POST') throw new HttpError(405, `method ${req.method} not allowed`);
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        await handleResponses(req, res, body);
+        return;
+      }
+      throw new HttpError(404, `no route for ${req.method} ${path}`);
+    })().catch((error) => {
+      log(`request failed: ${req.method} ${path} -> ${error instanceof Error ? error.message : String(error)}`);
+      if (res.headersSent) {
+        try { res.end(); } catch { /* 已断开 */ }
+        return;
+      }
+      sendError(res, error);
+    });
+  });
+
+  // 客户端断开时要能及时释放上游请求。
+  server.on('clientError', (_error, socket) => {
+    try { socket.destroy(); } catch { /* 已关闭 */ }
+  });
+
+  ctx.effect(() => {
+    const onError = (error) => log(`server error: ${String(error)}`);
+    server.on('error', onError);
+    server.listen(config.port, config.host, () => {
+      log(`listening on http://${config.host}:${config.port} (auth ${config.apiKey === '' ? 'off' : 'on'}, `
+        + `prefix "${config.groupPrefix}", `
+        + `allowProviders ${config.allowProviders.length === 0 ? 'all' : config.allowProviders.join(',')}, `
+        + `allowModels ${config.allowModels.length === 0 ? 'all' : config.allowModels.join(',')}, `
+        + `defaultReasoningEffort ${config.defaultReasoningEffort === '' ? 'upstream' : config.defaultReasoningEffort}`
+        + `${config.reasoningEffortExclude.length === 0 ? '' : ` (exclude ${config.reasoningEffortExclude.join(',')})`})`);
+    });
+    return () => {
+      server.off('error', onError);
+      // close() 会等现有连接；SSE 长连接可能挂着，用 closeAllConnections 兜底。
+      server.closeAllConnections?.();
+      server.close();
+    };
+  }, 'dsh-llm-gateway: http server');
+}
