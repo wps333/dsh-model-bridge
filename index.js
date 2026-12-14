@@ -16,6 +16,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import Schema from '@deepseek-ai/schemastery';
 
 export const name = 'dsh-model-bridge';
 export const inject = ['llm'];
@@ -38,6 +39,38 @@ const DEFAULTS = {
   // 用来放过那些「默认关思考」或「专门为省钱而存在」的模型。
   reasoningEffortExclude: [],
 };
+
+/**
+ * 配置 schema。声明它之后：
+ *   · 插件在设置面板里有了可编辑字段（不再依赖手改 cordis.patch.yml）；
+ *   · 激活时按此校验，写错类型会明确报错，而不是被静默忽略。
+ *
+ * 注意 apiKey 仍然存放在 config 里，而不是 credentials —— 它需要被明文读出来
+ * 填到外部客户端（cc-switch 之类），放进 credentials 反而取不回来。它只靠
+ * 绑定 127.0.0.1 保护，所以不要把这个服务暴露到回环之外。
+ */
+export const Config = Schema.object({
+  host: Schema.string().default('127.0.0.1')
+    .description('监听地址。只建议用回环地址；改成 0.0.0.0 会把网关暴露给局域网。'),
+  port: Schema.natural().min(1).max(65535).default(8394)
+    .description('监听端口。'),
+  apiKey: Schema.string().default('')
+    .description('Bearer 口令。任何请求都要带 Authorization: Bearer <该值>；留空则关闭校验。'),
+  groupPrefix: Schema.string().default('dsh')
+    .description('模型 id 前缀，最终形如 <前缀>/<provider>/<model>。'),
+  allowProviders: Schema.array(Schema.string()).default([])
+    .description('只暴露这些 provider 的模型；留空 = 全部 provider。'),
+  allowModels: Schema.array(Schema.string()).default([])
+    .description('在上面的基础上按 <provider>/<model> 精确收窄；留空 = 不额外收窄。'),
+  maxBodyBytes: Schema.natural().min(1024).default(256 * 1024 * 1024)
+    .description('接受的请求体上限（字节）。'),
+  modelCacheMs: Schema.natural().min(0).default(30_000)
+    .description('模型目录缓存时长（毫秒）。'),
+  defaultReasoningEffort: Schema.union(['', 'highest']).default('')
+    .description("客户端没传 reasoning_effort 时的默认档位：'' = 交给上游；'highest' = 该模型能到的最高档。"),
+  reasoningEffortExclude: Schema.array(Schema.string()).default([])
+    .description("不参与 'highest' 的模型，格式 <provider>/<model> 或裸 <model>。"),
+});
 
 const SSE_HEADERS = Object.freeze({
   'content-type': 'text/event-stream; charset=utf-8',
@@ -1054,7 +1087,230 @@ export function apply(ctx, rawConfig) {
     res.end();
   }
 
-  /* -------------------------- 路由 -------------------------- */
+  /* -------------------------- 设置界面用的路由 -------------------------- */
+
+  /**
+   * 这两个路由挂在 DSH 自己的 Web 服务上，而不是网关的 8394 —— 设置界面在浏览器里，
+   * 走的是 DSH 的源，且用 DSH 的会话鉴权（auth: 'required'），不经过 apiKey。
+   *
+   *   GET  /plugins/dsh-model-bridge/state   当前配置 + 可选模型目录
+   *   POST /plugins/dsh-model-bridge/config  保存配置（走 configEditor）
+   */
+  const PLUGIN_ROUTE_PREFIX = '/plugins/dsh-model-bridge';
+
+  /**
+   * 列出所有 provider 下的全部模型（不受 allowProviders / allowModels 约束），
+   * 供界面上的勾选列表使用。同时给出每个模型当前的「是否已暴露」状态。
+   */
+  async function buildPickerState() {
+    const providerIds = ctx.llm.listProviders()
+      .map((entry) => (typeof entry === 'string' ? entry : entry?.id))
+      .filter((id) => typeof id === 'string' && id !== '');
+
+    const providerFilter = new Set(config.allowProviders);
+    const modelAllow = new Set(config.allowModels);
+    const excluded = new Set(config.reasoningEffortExclude);
+
+    const providers = [];
+    for (const provider of providerIds) {
+      let models;
+      try {
+        models = await ctx.llm.listModels(provider);
+      } catch (error) {
+        providers.push({ id: provider, error: String(error), models: [] });
+        continue;
+      }
+      const rows = [];
+      for (const model of models ?? []) {
+        if (model === null || typeof model !== 'object') continue;
+        const id = typeof model.id === 'string' ? model.id : '';
+        if (id === '') continue;
+        // 已暴露 = 通过 provider 白名单（或白名单为空）且通过 model 白名单（或为空）。
+        const exposed = (providerFilter.size === 0 || providerFilter.has(provider))
+          && (modelAllow.size === 0 || modelAllow.has(`${provider}/${id}`));
+        rows.push({
+          model: id,
+          name: typeof model.name === 'string' ? model.name : id,
+          exposed,
+          effortExcluded: excluded.has(`${provider}/${id}`) || excluded.has(id),
+        });
+      }
+      rows.sort((a, b) => a.model.localeCompare(b.model));
+      providers.push({ id: provider, models: rows });
+    }
+    providers.sort((a, b) => a.id.localeCompare(b.id));
+
+    return {
+      config: {
+        host: config.host,
+        port: config.port,
+        // 回显明文：这个口令要复制到 cc-switch / Codex 之类的客户端里，藏起来就没法用了。
+        // 它只靠绑定 127.0.0.1 保护，不是需要保密的密钥。
+        apiKey: config.apiKey,
+        apiKeySet: config.apiKey !== '',
+        groupPrefix: config.groupPrefix,
+        allowProviders: config.allowProviders,
+        allowModels: config.allowModels,
+        maxBodyBytes: config.maxBodyBytes,
+        modelCacheMs: config.modelCacheMs,
+        defaultReasoningEffort: config.defaultReasoningEffort,
+        reasoningEffortExclude: config.reasoningEffortExclude,
+      },
+      exposedCount: catalog.length,
+      totalCount: providers.reduce((sum, p) => sum + p.models.length, 0),
+      providers,
+    };
+  }
+
+  function registerSettingsRoutes() {
+    const webServer = ctx.get('webServer');
+    if (webServer === undefined) {
+      log('webServer 不可用，设置界面路由未注册（插件本身仍正常工作）');
+      return () => {};
+    }
+
+    const disposeState = webServer.register({
+      kind: 'prefix',
+      path: `${PLUGIN_ROUTE_PREFIX}/state`,
+      auth: 'required',
+      handler: (req, res) => {
+        void (async () => {
+          if (req.method !== 'GET' && req.method !== 'HEAD') {
+            res.writeHead(405, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: `method ${req.method} not allowed` }));
+            return;
+          }
+          const state = await buildPickerState();
+          const body = JSON.stringify(state, null, 2);
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          });
+          res.end(body);
+        })().catch((error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          log(`state route failed: ${message}`);
+          if (!res.headersSent) {
+            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+          }
+          res.end(JSON.stringify({ error: message }));
+        });
+      },
+    });
+
+    const disposeSave = webServer.register({
+      kind: 'exact',
+      path: `${PLUGIN_ROUTE_PREFIX}/config`,
+      auth: 'required',
+      handler: (req, res) => {
+        void (async () => {
+          if (req.method !== 'POST') {
+            res.writeHead(405, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: `method ${req.method} not allowed` }));
+            return;
+          }
+          const payload = await readSettingsBody(req, 1024 * 1024);
+          const result = await saveConfig(payload);
+          res.writeHead(result.ok ? 200 : 400, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          });
+          res.end(JSON.stringify(result));
+        })().catch((error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          log(`config route failed: ${message}`);
+          if (!res.headersSent) {
+            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+          }
+          res.end(JSON.stringify({ ok: false, error: message }));
+        });
+      },
+    });
+
+    return () => {
+      disposeState();
+      disposeSave();
+    };
+  }
+
+  /** 读设置页提交的 JSON；体积上限很小，设置不该有几十兆。 */
+  function readSettingsBody(req, limit) {
+    return new Promise((resolveBody, rejectBody) => {
+      let size = 0;
+      const chunks = [];
+      req.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > limit) {
+          rejectBody(new HttpError(413, 'settings body too large'));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        if (text.trim() === '') {
+          resolveBody({});
+          return;
+        }
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            rejectBody(new HttpError(400, 'settings body must be a JSON object'));
+            return;
+          }
+          resolveBody(parsed);
+        } catch {
+          rejectBody(new HttpError(400, 'settings body is not valid JSON'));
+        }
+      });
+      req.on('error', rejectBody);
+    });
+  }
+
+  /**
+   * 保存配置。只接受 Config schema 里声明过的字段；其余字段忽略，避免界面把
+   * 未知键写进用户的 cordis.patch.yml。
+   *
+   * 必须走 configEditor：插件不许自己读写 profile 的 cordis.patch.yml。
+   */
+  async function saveConfig(payload) {
+    const entry = ctx.fiber?.entry;
+    if (entry === undefined) {
+      return { ok: false, error: '这个 profile 里无法保存配置（找不到 loader entry）' };
+    }
+    const editor = ctx.get('configEditor');
+    if (editor === undefined) {
+      return { ok: false, error: '这个 profile 没有 config editor，无法保存配置' };
+    }
+
+    const ALLOWED = new Set([
+      'host', 'port', 'apiKey', 'groupPrefix', 'allowProviders', 'allowModels',
+      'maxBodyBytes', 'modelCacheMs', 'defaultReasoningEffort', 'reasoningEffortExclude',
+    ]);
+
+    const patch = {};
+    for (const [key, value] of Object.entries(payload)) {
+      if (!ALLOWED.has(key)) continue;
+      // apiKeySet 只是界面回显用的布尔，不参与写回。
+      patch[key] = value;
+    }
+    if (Object.keys(patch).length === 0) {
+      return { ok: false, error: '没有可保存的字段' };
+    }
+
+    try {
+      await editor.edit(entry, (current) => ({ ...current, ...patch }));
+      log(`配置已保存：${Object.keys(patch).join(', ')}`);
+      return { ok: true, saved: Object.keys(patch) };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log(`配置保存被拒绝：${message}`);
+      return { ok: false, error: message };
+    }
+  }
+
+  /* -------------------------- 网关 HTTP 服务 -------------------------- */
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `${config.host}:${config.port}`}`);
@@ -1126,4 +1382,8 @@ export function apply(ctx, rawConfig) {
       server.close();
     };
   }, 'dsh-model-bridge: http server');
+
+  // 设置界面的两个路由挂在 DSH 自己的 Web 服务上；没有 webServer 时静默跳过，
+  // 网关本身不依赖它。
+  ctx.effect(() => registerSettingsRoutes(), 'dsh-model-bridge: settings routes');
 }

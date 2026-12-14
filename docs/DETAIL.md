@@ -90,9 +90,31 @@ DSH 里通常同时挂着好几家模型（官方 DeepSeek、WorkBuddy、各种�
 | 推理档位回落到最高档 | 传了不合法值时，宁可给最强推理，也不悄悄退回上游默认（某些上游默认等于不思考） |
 | 模型目录 30 秒缓存 | 面板新增模型后最多等这么久 |
 
+## 配置界面
+
+插件声明了 `Config` schema（Schemastery），并在 `plugins.bundle.config` 槽位注册了
+配置面板，可在 **设置 → 插件 → dsh-model-bridge** 直接编辑，不必手改 YAML。
+
+面板与两个只读/写入路由配合，路由挂在 DSH 的 Web 服务上（不是网关的 8394），
+使用 DSH 会话鉴权：
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/plugins/dsh-model-bridge/state` | 当前配置 + 全部 provider 的模型清单 |
+| POST | `/plugins/dsh-model-bridge/config` | 保存配置 |
+
+保存走 `ctx.get('configEditor').edit(entry, fn)`，只接受 schema 里声明过的字段。
+插件不直接读写 profile 的 `cordis.patch.yml` —— 那个文件属于用户，含其它插件的
+`insert` 行和 `!!js` 表达式。保存后插件会重启以重建监听配置。
+
+**模型勾选的折算规则**：
+
+- 某 provider 的模型**全选** → 写入 `allowProviders`，该 provider 之后新增的模型自动暴露
+- 只选**部分** → 写入 `allowModels`，形成精确白名单
+
 ## 配置
 
-在 profile 的 `cordis.patch.yml` 里覆盖插件行：
+在 profile 的 `cordis.patch.yml` 里覆盖插件行，或在设置面板里改（二者等价）：
 
 ```yaml
 - insert:

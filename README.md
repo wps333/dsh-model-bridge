@@ -44,7 +44,11 @@ dsh plugin --profile <profile> add "D:\path\to\dsh-model-bridge"
 
 ## Configuration
 
-Every default can be overridden in your profile's `cordis.patch.yml`:
+Every default can be overridden in your profile's `cordis.patch.yml`, **or from
+the plugin's own settings page** — open Settings → Plugins → `dsh-model-bridge`.
+The page edits the same values (model exposure, reasoning effort, port, prefix,
+access key) and writes them back through the profile's config editor, so you
+never have to touch YAML by hand.
 
 ```yaml
 - insert:
@@ -62,6 +66,18 @@ Every default can be overridden in your profile's `cordis.patch.yml`:
         maxBodyBytes: 268435456     # 256 MiB
         modelCacheMs: 30000         # catalog cache TTL
 ```
+
+### The settings page
+
+The page lists every model of every provider with a checkbox. What you tick is
+what `/v1/models` exposes:
+
+- Tick **all** models of a provider → it is written to `allowProviders`, so models
+  that provider adds later appear automatically.
+- Tick only **some** → those exact `<provider>/<model>` ids go into `allowModels`,
+  a precise allow-list.
+
+Saving restarts the plugin so the new listening config takes effect.
 
 ### `allowModels` and `allowProviders`
 
@@ -99,6 +115,11 @@ it materially increases token usage and latency.
   `Authorization: Bearer <that value>`.
 - Setting it to `''` disables the check, leaving only the loopback binding as
   protection. **Not recommended** on a shared machine.
+- It is stored as plain configuration and shown in the settings page, because
+  clients such as cc-switch need you to copy the value. It is a shared secret for
+  the loopback port, not a credential for an upstream — if you ever expose this
+  service beyond loopback, generate a long random value first (the settings page
+  has a button for that).
 
 ## Known limitations
 
