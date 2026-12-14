@@ -15,7 +15,8 @@
     "locale",
     "docs",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "keywords": [
     "dsh",
@@ -24,10 +25,19 @@
     "cordis",
     "openai",
     "openai-compatible",
-    "gateway",
+    "bridge",
     "codex",
-    "cc-switch"
+    "cc-switch",
+    "responses-api"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wps333/dsh-model-bridge.git"
+  },
+  "homepage": "https://github.com/wps333/dsh-model-bridge",
+  "bugs": {
+    "url": "https://github.com/wps333/dsh-model-bridge/issues"
+  },
   "scripts": {
     "test": "node test.mjs",
     "test:protocol": "node test.mjs --no-gen"
