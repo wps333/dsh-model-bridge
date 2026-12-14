@@ -97,7 +97,7 @@ DSH 里通常同时挂着好几家模型（官方 DeepSeek、WorkBuddy、各种�
 ```yaml
 - insert:
     - id: local-llm-gateway
-      name: 'dsh-llm-gateway'
+      name: 'dsh-model-bridge'
       config:
         host: '127.0.0.1'
         port: 8394
@@ -112,7 +112,7 @@ DSH 里通常同时挂着好几家模型（官方 DeepSeek、WorkBuddy、各种�
 
 ## 排障
 
-日志：`~/.dsh/dsh-llm-gateway.log`
+日志：`~/.dsh/dsh-model-bridge.log`
 
 - 启动时打 `listening on http://…`，含 auth 状态、前缀、白名单
 - 模型目录刷新时打 `模型目录已刷新：N 个（...）`

@@ -1,4 +1,4 @@
-# dsh-llm-gateway
+# dsh-model-bridge
 
 Expose the models already registered in **DeepSeek Harness** as a single local
 **OpenAI-compatible endpoint**. Codex, cc-switch, and any OpenAI SDK can call it
@@ -33,13 +33,13 @@ A bare id is also accepted as long as it is unique in the catalog.
 ## Install
 
 ```bash
-dsh plugin --profile <profile> add dsh-llm-gateway
+dsh plugin --profile <profile> add dsh-model-bridge
 ```
 
 Or point it at a local checkout while developing:
 
 ```bash
-dsh plugin --profile <profile> add "D:\path\to\dsh-llm-gateway"
+dsh plugin --profile <profile> add "D:\path\to\dsh-model-bridge"
 ```
 
 ## Configuration
@@ -49,7 +49,7 @@ Every default can be overridden in your profile's `cordis.patch.yml`:
 ```yaml
 - insert:
     - id: local-llm-gateway
-      name: 'dsh-llm-gateway'
+      name: 'dsh-model-bridge'
       config:
         host: '127.0.0.1'          # loopback only
         port: 8394
@@ -131,10 +131,10 @@ uniqueness, and Responses non-streaming / tools / streaming event sequence.
 
 ## Troubleshooting
 
-Logs go to `~/.dsh/dsh-llm-gateway.log`:
+Logs go to `~/.dsh/dsh-model-bridge.log`:
 
 ```bash
-tail -20 ~/.dsh/dsh-llm-gateway.log
+tail -20 ~/.dsh/dsh-model-bridge.log
 ```
 
 On startup it logs `listening on http://…` with the auth state, prefix, and

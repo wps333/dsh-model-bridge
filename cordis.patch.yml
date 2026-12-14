@@ -2,7 +2,7 @@
 # them under the same `config:` key in your profile's own cordis.patch.yml.
 - insert:
     - id: local-llm-gateway
-      name: 'dsh-llm-gateway'
+      name: 'dsh-model-bridge'
       config:
         # Bind to loopback only. Do not change this unless you really know why.
         host: '127.0.0.1'

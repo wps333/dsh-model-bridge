@@ -1,5 +1,5 @@
 {
-  "name": "dsh-llm-gateway",
+  "name": "dsh-model-bridge",
   "version": "0.1.0",
   "type": "module",
   "description": "Expose the models already registered in DeepSeek Harness as one local OpenAI-compatible endpoint, for Codex / cc-switch / any OpenAI SDK.",

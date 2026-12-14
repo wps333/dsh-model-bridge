@@ -1,5 +1,5 @@
 /**
- * dsh-llm-gateway — 把 DSH 里已注册的模型暴露成本机 OpenAI 兼容端点。
+ * dsh-model-bridge — 把 DSH 里已注册的模型暴露成本机 OpenAI 兼容端点。
  *
  * 设计要点（都是从 DSH 的实际 API 形状推出来的，不是猜的）：
  *
@@ -17,7 +17,7 @@ import { appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-export const name = 'dsh-llm-gateway';
+export const name = 'dsh-model-bridge';
 export const inject = ['llm'];
 
 /** 默认配置。写错的字段会被静默忽略，所以启动日志会打一遍生效值。 */
@@ -53,7 +53,7 @@ const SSE_HEADERS = Object.freeze({
 
 function makeLog() {
   // 桌面端 stderr 不落文件，写固定路径便于排障；失败不影响主流程。
-  const file = join(homedir(), '.dsh', 'dsh-llm-gateway.log');
+  const file = join(homedir(), '.dsh', 'dsh-model-bridge.log');
   return (message) => {
     try {
       appendFileSync(file, `[${new Date().toISOString()}] ${message}\n`);
@@ -1125,5 +1125,5 @@ export function apply(ctx, rawConfig) {
       server.closeAllConnections?.();
       server.close();
     };
-  }, 'dsh-llm-gateway: http server');
+  }, 'dsh-model-bridge: http server');
 }
