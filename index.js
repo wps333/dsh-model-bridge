@@ -1162,75 +1162,81 @@ export function apply(ctx, rawConfig) {
     };
   }
 
+  /**
+   * 注册设置路由。webServer 比插件晚挂载（桌面端甚至可能一直不出现），
+   * 所以不能在这里直接 ctx.get('webServer') —— 拿到的多半是 undefined。
+   * 用嵌套 ctx.inject(['webServer'], ...) 等它就绪后再注册，webServer 晚到
+   * 也能补上；始终没有 webServer 时什么也不做，网关本身不受影响。
+   */
   function registerSettingsRoutes() {
-    const webServer = ctx.get('webServer');
-    if (webServer === undefined) {
-      log('webServer 不可用，设置界面路由未注册（插件本身仍正常工作）');
-      return () => {};
-    }
+    ctx.inject(['webServer'], (webCtx) => {
+      const webServer = webCtx.webServer;
+      if (webServer === undefined) return;
 
-    const disposeState = webServer.register({
-      kind: 'prefix',
-      path: `${PLUGIN_ROUTE_PREFIX}/state`,
-      auth: 'required',
-      handler: (req, res) => {
-        void (async () => {
-          if (req.method !== 'GET' && req.method !== 'HEAD') {
-            res.writeHead(405, { 'content-type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ error: `method ${req.method} not allowed` }));
-            return;
-          }
-          const state = await buildPickerState();
-          const body = JSON.stringify(state, null, 2);
-          res.writeHead(200, {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
+      const disposeState = webServer.register({
+        kind: 'prefix',
+        path: `${PLUGIN_ROUTE_PREFIX}/state`,
+        auth: 'required',
+        handler: (req, res) => {
+          void (async () => {
+            if (req.method !== 'GET' && req.method !== 'HEAD') {
+              res.writeHead(405, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ error: `method ${req.method} not allowed` }));
+              return;
+            }
+            const state = await buildPickerState();
+            const body = JSON.stringify(state, null, 2);
+            res.writeHead(200, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            });
+            res.end(body);
+          })().catch((error) => {
+            const message = error instanceof Error ? error.message : String(error);
+            log(`state route failed: ${message}`);
+            if (!res.headersSent) {
+              res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+            }
+            res.end(JSON.stringify({ error: message }));
           });
-          res.end(body);
-        })().catch((error) => {
-          const message = error instanceof Error ? error.message : String(error);
-          log(`state route failed: ${message}`);
-          if (!res.headersSent) {
-            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
-          }
-          res.end(JSON.stringify({ error: message }));
-        });
-      },
-    });
+        },
+      });
 
-    const disposeSave = webServer.register({
-      kind: 'exact',
-      path: `${PLUGIN_ROUTE_PREFIX}/config`,
-      auth: 'required',
-      handler: (req, res) => {
-        void (async () => {
-          if (req.method !== 'POST') {
-            res.writeHead(405, { 'content-type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ error: `method ${req.method} not allowed` }));
-            return;
-          }
-          const payload = await readSettingsBody(req, 1024 * 1024);
-          const result = await saveConfig(payload);
-          res.writeHead(result.ok ? 200 : 400, {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
+      const disposeSave = webServer.register({
+        kind: 'exact',
+        path: `${PLUGIN_ROUTE_PREFIX}/config`,
+        auth: 'required',
+        handler: (req, res) => {
+          void (async () => {
+            if (req.method !== 'POST') {
+              res.writeHead(405, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ error: `method ${req.method} not allowed` }));
+              return;
+            }
+            const payload = await readSettingsBody(req, 1024 * 1024);
+            const result = await saveConfig(payload);
+            res.writeHead(result.ok ? 200 : 400, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            });
+            res.end(JSON.stringify(result));
+          })().catch((error) => {
+            const message = error instanceof Error ? error.message : String(error);
+            log(`config route failed: ${message}`);
+            if (!res.headersSent) {
+              res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+            }
+            res.end(JSON.stringify({ ok: false, error: message }));
           });
-          res.end(JSON.stringify(result));
-        })().catch((error) => {
-          const message = error instanceof Error ? error.message : String(error);
-          log(`config route failed: ${message}`);
-          if (!res.headersSent) {
-            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
-          }
-          res.end(JSON.stringify({ ok: false, error: message }));
-        });
-      },
-    });
+        },
+      });
 
-    return () => {
-      disposeState();
-      disposeSave();
-    };
+      log('设置界面路由已注册（webServer 就绪）');
+      webCtx.effect(() => () => {
+        disposeState();
+        disposeSave();
+      }, 'dsh-model-bridge: settings routes');
+    });
   }
 
   /** 读设置页提交的 JSON；体积上限很小，设置不该有几十兆。 */
@@ -1383,7 +1389,7 @@ export function apply(ctx, rawConfig) {
     };
   }, 'dsh-model-bridge: http server');
 
-  // 设置界面的两个路由挂在 DSH 自己的 Web 服务上；没有 webServer 时静默跳过，
-  // 网关本身不依赖它。
-  ctx.effect(() => registerSettingsRoutes(), 'dsh-model-bridge: settings routes');
+  // 设置界面的两个路由挂在 DSH 自己的 Web 服务上。webServer 晚挂载，
+  // registerSettingsRoutes 内部用嵌套 inject 等它；网关本身不依赖它。
+  registerSettingsRoutes();
 }

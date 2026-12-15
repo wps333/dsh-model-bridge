@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Expose the models already registered in DeepSeek Harness as one local OpenAI-compatible endpoint, for Codex / cc-switch / any OpenAI SDK.",
   "exports": {
