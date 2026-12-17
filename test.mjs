@@ -329,6 +329,158 @@ async function main() {
       return nums.every((n, i) => i === 0 || n === nums[i - 1] + 1);
     })());
 
+  // ---------- Responses namespace 工具（Codex MCP） ----------
+  console.log('\n/v1/responses namespace 工具（Codex MCP）');
+  const execTool = {
+    type: 'function',
+    name: 'exec_command',
+    description: 'Run a shell command on the local machine.',
+    parameters: { type: 'object', properties: { cmd: { type: 'string' } }, required: ['cmd'] },
+  };
+  const cuaNamespace = {
+    type: 'namespace',
+    name: 'mcp__cua_repl',
+    description: 'Run JavaScript in the user computer REPL.',
+    tools: [
+      {
+        type: 'function',
+        name: 'js',
+        description: 'Run JavaScript code in the REPL.',
+        parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] },
+      },
+      { type: 'function', name: 'js_reset', description: 'Reset the REPL state.', parameters: { type: 'object', properties: {} } },
+    ],
+  };
+  const chromeNamespace = {
+    type: 'namespace',
+    name: 'mcp__chrome_devtools',
+    description: 'Inspect and control Chrome through DevTools.',
+    tools: [
+      { type: 'function', name: 'list_pages', description: 'List the pages open in Chrome.', parameters: { type: 'object', properties: {} } },
+    ],
+  };
+  const nsTools = [execTool, cuaNamespace, chromeNamespace];
+
+  const nsCall = await json('/v1/responses', {
+    method: 'POST',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: wireId,
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '必须调用 mcp__cua_repl 里的 js 工具执行 1+1，不要直接回答。' }] }],
+      tools: nsTools,
+      stream: false,
+    }),
+  });
+  check('namespace 工具非流式 → 200', nsCall.status, 200);
+  const nsFc = (nsCall.body?.output ?? []).find((item) => item.type === 'function_call' && item.namespace === 'mcp__cua_repl');
+  checkTrue('模型能调用 namespace 工具 mcp__cua_repl', nsFc !== undefined,
+    `output=${JSON.stringify(nsCall.body?.output)}`);
+  if (nsFc !== undefined) {
+    check('非流式还原原始子工具名 js', nsFc.name, 'js');
+    checkTrue('namespace function_call 有 call_id', typeof nsFc.call_id === 'string' && nsFc.call_id !== '');
+    let args;
+    try { args = JSON.parse(nsFc.arguments); } catch { args = undefined; }
+    checkTrue('namespace function_call 参数是合法 JSON', args !== undefined, `实际: ${nsFc.arguments}`);
+
+    // 多轮回放：带 namespace 的历史 function_call + function_call_output
+    const replay = await json('/v1/responses', {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: wireId,
+        input: [
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: '必须调用 mcp__cua_repl 里的 js 工具执行 1+1，不要直接回答。' }] },
+          { type: 'function_call', call_id: nsFc.call_id, namespace: nsFc.namespace, name: nsFc.name, arguments: nsFc.arguments },
+          { type: 'function_call_output', call_id: nsFc.call_id, output: '2' },
+        ],
+        tools: nsTools,
+        stream: false,
+      }),
+    });
+    check('namespace function_call/function_call_output 回放 → 200', replay.status, 200);
+    const replayText = (replay.body?.output ?? [])
+      .filter((item) => item.type === 'message')
+      .flatMap((item) => item.content ?? [])
+      .map((part) => part.text ?? '')
+      .join('');
+    const replayFc = (replay.body?.output ?? []).filter((item) => item.type === 'function_call');
+    checkTrue('回放后模型有回答（或继续调用工具）', replayText.trim() !== '' || replayFc.length > 0,
+      `output=${JSON.stringify(replay.body?.output)}`);
+  }
+
+  const chromeCall = await json('/v1/responses', {
+    method: 'POST',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: wireId,
+      input: '必须调用 mcp__chrome_devtools 里的 list_pages 工具列出当前页面，不要直接回答。',
+      tools: nsTools,
+      stream: false,
+    }),
+  });
+  const chromeFc = (chromeCall.body?.output ?? []).find((item) => item.type === 'function_call' && item.namespace === 'mcp__chrome_devtools');
+  checkTrue('模型能调用 mcp__chrome_devtools__list_pages', chromeFc !== undefined,
+    `output=${JSON.stringify(chromeCall.body?.output)}`);
+  if (chromeFc !== undefined) check('chrome_devtools 子工具名还原为 list_pages', chromeFc.name, 'list_pages');
+
+  const regCall = await json('/v1/responses', {
+    method: 'POST',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: wireId,
+      input: '只调用 exec_command 工具执行 echo hi，不要调用其它工具，不要直接回答。',
+      tools: nsTools,
+      stream: false,
+    }),
+  });
+  const regFc = (regCall.body?.output ?? []).find((item) => item.type === 'function_call');
+  checkTrue('普通 function 工具 exec_command 仍可调用', regFc?.name === 'exec_command',
+    `output=${JSON.stringify(regCall.body?.output)}`);
+  checkTrue('普通 function_call 不带 namespace', regFc !== undefined && !('namespace' in regFc),
+    `fc=${JSON.stringify(regFc)}`);
+
+  const nsStream = await sse('/v1/responses', {
+    model: wireId,
+    input: '必须调用 mcp__cua_repl 里的 js 工具执行 1+1，不要直接回答。',
+    tools: nsTools,
+    stream: true,
+  });
+  check('namespace 工具流式 → 200', nsStream.status, 200);
+  const streamDatas = nsStream.events.map((event) => event.data).filter(Boolean);
+  const streamNames = streamDatas.map((data) => data.type).filter(Boolean);
+  check('流式以 response.created 开始', streamNames[0], 'response.created');
+  check('流式以 response.completed 结束', streamNames.at(-1), 'response.completed');
+  checkTrue('流式 sequence_number 递增',
+    (() => {
+      const nums = streamDatas.map((data) => data.sequence_number).filter((n) => typeof n === 'number');
+      return nums.length > 0 && nums.every((n, i) => i === 0 || n === nums[i - 1] + 1);
+    })());
+  const addedFc = streamDatas.find((data) => data.type === 'response.output_item.added' && data.item?.type === 'function_call');
+  checkTrue('流式 output_item.added 还原 namespace/name',
+    addedFc?.item?.namespace === 'mcp__cua_repl' && addedFc?.item?.name === 'js',
+    `item=${JSON.stringify(addedFc?.item)}`);
+  const doneFc = streamDatas.find((data) => data.type === 'response.output_item.done' && data.item?.type === 'function_call');
+  checkTrue('流式 output_item.done 还原 namespace/name',
+    doneFc?.item?.namespace === 'mcp__cua_repl' && doneFc?.item?.name === 'js',
+    `item=${JSON.stringify(doneFc?.item)}`);
+  const completed = streamDatas.find((data) => data.type === 'response.completed');
+  const completedFc = (completed?.response?.output ?? []).find((item) => item.type === 'function_call');
+  checkTrue('流式 response.completed 输出含还原后的 function_call',
+    completedFc?.namespace === 'mcp__cua_repl' && completedFc?.name === 'js',
+    `fc=${JSON.stringify(completedFc)}`);
+
+  const regStream = await sse('/v1/responses', {
+    model: wireId,
+    input: '必须调用 exec_command 工具执行 echo hi，不要调用其它工具，不要直接回答。',
+    tools: [execTool],
+    stream: true,
+  });
+  const regStreamDatas = regStream.events.map((event) => event.data).filter(Boolean);
+  const regDoneFc = regStreamDatas.find((data) => data.type === 'response.output_item.done' && data.item?.type === 'function_call');
+  checkTrue('普通 function 工具流式输出保持原名且无 namespace',
+    regDoneFc?.item?.name === 'exec_command' && !('namespace' in (regDoneFc?.item ?? {})),
+    `item=${JSON.stringify(regDoneFc?.item)}`);
+
   return report();
 }
 

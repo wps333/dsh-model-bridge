@@ -185,10 +185,13 @@ function assistantToDsh(raw, source) {
   for (const call of Array.isArray(raw.tool_calls) ? raw.tool_calls : []) {
     const fn = call?.function;
     if (fn === null || fn === undefined) continue;
+    const rawName = typeof fn.name === 'string' ? fn.name : '';
     blocks.push({
       type: 'tool-call',
       id: typeof call.id === 'string' && call.id !== '' ? call.id : newId(),
-      name: typeof fn.name === 'string' ? fn.name : '',
+      name: typeof call.namespace === 'string' && call.namespace !== ''
+        ? namespacedToolName(call.namespace, rawName)
+        : rawName,
       // DSH 的 tool-call.arguments 是 JSON 字符串，不是对象。
       arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
     });
@@ -289,11 +292,16 @@ export function responsesInputToChat(input, instructions) {
         openAssistant = { role: 'assistant', content: '', tool_calls: [] };
         messages.push(openAssistant);
       }
+      const rawName = item.name ?? '';
       openAssistant.tool_calls.push({
         id: item.call_id ?? item.id ?? newId(),
         type: 'function',
         function: {
-          name: item.name ?? '',
+          // Responses 里带 namespace 的 function_call（Codex 的 MCP 工具）回放时
+          // 要还原成与 toolsToDsh 相同的拍平名，才能对上下文的工具定义。
+          name: typeof item.namespace === 'string' && item.namespace !== ''
+            ? namespacedToolName(item.namespace, rawName)
+            : rawName,
           arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}),
         },
       });
@@ -316,12 +324,46 @@ export function responsesInputToChat(input, instructions) {
   return messages;
 }
 
-/** OpenAI tools → DSH tools。只认 function 形式。 */
-export function toolsToDsh(tools) {
-  if (!Array.isArray(tools)) return undefined;
+/** namespace 子工具拍平后的 DSH 工具名：`<namespace>__<childName>`。 */
+function namespacedToolName(namespace, name) {
+  return `${namespace}__${name}`;
+}
+
+/**
+ * 展开 Responses API 里 Codex 发来的 namespace 工具，并产出拍平名到原始
+ * `{ namespace, name }` 的映射（供输出还原和回放使用）。
+ *
+ * Codex 把一个 MCP server 下发成 `{ type: 'namespace', name: 'mcp__cua_repl',
+ * tools: [{ type: 'function', name: 'js', parameters: ... }, ...] }`。DSH 只认
+ * 扁平 function 工具，所以把每个 function 子工具拍平成 `<namespace>__<name>`，
+ * 并保留 description / parameters。其余工具类型（custom 等）维持现状跳过。
+ */
+export function expandTools(tools) {
+  const aliases = new Map();
+  if (!Array.isArray(tools)) return { tools: undefined, aliases };
   const out = [];
   for (const tool of tools) {
     if (tool === null || typeof tool !== 'object') continue;
+    if (tool.type === 'namespace') {
+      const namespace = typeof tool.name === 'string' ? tool.name : '';
+      if (namespace === '' || !Array.isArray(tool.tools)) continue;
+      for (const child of tool.tools) {
+        if (child === null || typeof child !== 'object') continue;
+        if (child.type !== undefined && child.type !== 'function') continue;
+        const fn = child.function ?? child;
+        if (typeof fn?.name !== 'string' || fn.name === '') continue;
+        const flatName = namespacedToolName(namespace, fn.name);
+        aliases.set(flatName, { namespace, name: fn.name });
+        out.push({
+          name: flatName,
+          description: typeof fn.description === 'string' ? fn.description : '',
+          parameters: fn.parameters !== null && typeof fn.parameters === 'object'
+            ? fn.parameters
+            : { type: 'object', properties: {} },
+        });
+      }
+      continue;
+    }
     if (tool.type !== undefined && tool.type !== 'function') continue;
     const fn = tool.function ?? tool;
     if (typeof fn?.name !== 'string' || fn.name === '') continue;
@@ -333,7 +375,23 @@ export function toolsToDsh(tools) {
         : { type: 'object', properties: {} },
     });
   }
-  return out.length > 0 ? out : undefined;
+  return { tools: out.length > 0 ? out : undefined, aliases };
+}
+
+/** OpenAI tools → DSH tools。认 function 形式与 namespace 下的 function 子工具。 */
+export function toolsToDsh(tools) {
+  return expandTools(tools).tools;
+}
+
+/**
+ * DSH 返回的拍平工具名 → Responses function_call 的身份字段。
+ * 命中 namespace 映射时还原成 `{ namespace, name: 原始子工具名 }`，
+ * 普通函数工具返回 `{ name: 原名 }`（不带 namespace）。
+ */
+export function functionCallIdentity(flatName, toolAliases) {
+  const origin = toolAliases.get(flatName);
+  if (origin === undefined) return { name: flatName };
+  return { namespace: origin.namespace, name: origin.name };
 }
 
 /* ------------------------------------------------------------------ *
@@ -697,9 +755,11 @@ export function apply(ctx, rawConfig) {
       const fallback = defaultEffortFor(route);
       if (fallback !== undefined) options.reasoningEffort = fallback;
     }
-    const tools = toolsToDsh(body.tools);
-    if (tools !== undefined) options.tools = tools;
-    return options;
+    // namespace 工具只在 Responses（Codex MCP）里出现，但 chat 也走同一套展开；
+    // 返回 alias 表给 Responses 输出把拍平名还原成 namespace + 原始子工具名。
+    const expanded = expandTools(body.tools);
+    if (expanded.tools !== undefined) options.tools = expanded.tools;
+    return { options, toolAliases: expanded.aliases };
   }
 
   /* -------------------------- Endpoint: /v1/models -------------------------- */
@@ -733,7 +793,7 @@ export function apply(ctx, rawConfig) {
       model: route.model,
     });
     if (messages.length === 0) throw new HttpError(400, 'messages must contain at least one entry');
-    const options = buildOptions(route, body, messages, system);
+    const { options } = buildOptions(route, body, messages, system);
     const stream = body.stream === true;
     const id = `chatcmpl-${newId().replaceAll('-', '').slice(0, 24)}`;
     const created = Math.floor(Date.now() / 1000);
@@ -883,7 +943,7 @@ export function apply(ctx, rawConfig) {
       model: route.model,
     });
     if (messages.length === 0) throw new HttpError(400, 'input must contain at least one entry');
-    const options = buildOptions(route, body, messages, system);
+    const { options, toolAliases } = buildOptions(route, body, messages, system);
     const stream = body.stream === true;
     const responseIdValue = `resp_${newId().replaceAll('-', '').slice(0, 24)}`;
     const created = Math.floor(Date.now() / 1000);
@@ -910,7 +970,7 @@ export function apply(ctx, rawConfig) {
           id: `fc_${newId().replaceAll('-', '').slice(0, 24)}`,
           status: 'completed',
           call_id: call.id,
-          name: call.function.name,
+          ...functionCallIdentity(call.function.name, toolAliases),
           arguments: call.function.arguments === '' ? '{}' : call.function.arguments,
         });
       }
@@ -955,20 +1015,29 @@ export function apply(ctx, rawConfig) {
     };
 
     const toolItems = new Map();
+    /** 命中 namespace 映射时把 item 还原成 namespace + 原始子工具名，否则保持原名。 */
+    const applyToolIdentity = (item, flatName) => {
+      const identity = functionCallIdentity(flatName, toolAliases);
+      if (identity.namespace === undefined) delete item.namespace;
+      else item.namespace = identity.namespace;
+      item.name = identity.name;
+    };
     const openTool = (callId, toolName) => {
       let state = toolItems.get(callId);
       if (state !== undefined) return state;
       state = { index: items.length, id: `fc_${newId().replaceAll('-', '').slice(0, 24)}`, callId, name: toolName ?? '', args: '' };
       toolItems.set(callId, state);
-      items.push({
+      const item = {
         type: 'function_call',
         id: state.id,
         status: 'in_progress',
         call_id: state.callId,
         name: state.name,
         arguments: '',
-      });
-      emit('response.output_item.added', { output_index: state.index, item: items[state.index] });
+      };
+      if (state.name !== '') applyToolIdentity(item, state.name);
+      items.push(item);
+      emit('response.output_item.added', { output_index: state.index, item });
       return state;
     };
 
@@ -992,7 +1061,7 @@ export function apply(ctx, rawConfig) {
           const state = openTool(callId, chunk.name);
           if (typeof chunk.name === 'string' && chunk.name !== '' && state.name === '') {
             state.name = chunk.name;
-            items[state.index].name = chunk.name;
+            applyToolIdentity(items[state.index], chunk.name);
           }
           if (typeof chunk.argumentsDelta === 'string' && chunk.argumentsDelta !== '') {
             state.args += chunk.argumentsDelta;
@@ -1014,7 +1083,7 @@ export function apply(ctx, rawConfig) {
               : JSON.stringify(block.arguments ?? {});
             if (typeof block.name === 'string' && block.name !== '') {
               state.name = block.name;
-              items[state.index].name = block.name;
+              applyToolIdentity(items[state.index], block.name);
             }
             if (args !== state.args) {
               state.args = args;

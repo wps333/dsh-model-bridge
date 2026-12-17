@@ -47,6 +47,9 @@ DSH 里通常同时挂着好几家模型（官方 DeepSeek、WorkBuddy、各种�
 - 并行调用各给一个独立的 `index`（OpenAI 协议里 index 是区分不同 tool_call 的键，
   写死 0 会让客户端把它们合并成一个）
 - `tool-call-delta` 与 `block-end` 两条路径都处理，后者用于拿到完整参数
+- Codex Responses 的 namespace 工具（MCP server，如 `mcp__cua_repl`、`mcp__chrome_devtools`）
+  展开为 `<namespace>__<name>` 的普通 function 工具下发；返回 `function_call` 时还原
+  `namespace` + 原始 `name`，历史回放（`function_call` / `function_call_output`）按同一规则拍平
 
 **推理档位**
 
