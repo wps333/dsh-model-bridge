@@ -86,8 +86,8 @@ DSH 里通常同时挂着好几家模型（官方 DeepSeek、WorkBuddy、各种�
 - 工具调用：产生 tool_calls、参数合法 JSON、多轮往返、并行 index 唯一
 - Responses：非流式、function_call、多轮往返、流式事件序列、sequence_number 递增
 
-**未验证**：真实 Codex 客户端的端到端调用（本机未接），
-以及图片输入（未实现，`image_url` 会被当空文本忽略）。
+**已验证**：内联 data URL 图片经 `/v1/responses` 与 `/v1/chat/completions` 送入
+支持视觉的模型可正确识别；远程 http(s) URL 仍按约定忽略，不做抓取。
 
 ## 已知限制
 
@@ -96,7 +96,7 @@ DSH 里通常同时挂着好几家模型（官方 DeepSeek、WorkBuddy、各种�
 | `max_tokens` 可能不被上游遵守 | 网关如实传给 DSH，但 workbuddy 通道实测忽略它（8 和 500 都产出 160+ tokens） |
 | Responses 输入的 `reasoning` 项被丢弃 | 上游推理是加密私有载荷，不能回放 |
 | 无状态，不支持 `previous_response_id` / `store` | 每轮重放完整历史 |
-| 不处理图片 | `image_url` / `input_image` 被当空文本；未接 attachments 服务 |
+| 图片只支持内联 data URL | `input_image` / `image_url` 的 `data:image/...;base64` 会经 attachments 保存为 DSH 图片块；远程 http(s) URL 不处理（忽略），工具返回的图片不转附件；模型本身是否支持视觉由上游决定 |
 | 推理档位回落到最高档 | 传了不合法值时，宁可给最强推理，也不悄悄退回上游默认（某些上游默认等于不思考） |
 | 模型目录 30 秒缓存 | 面板新增模型后最多等这么久 |
 

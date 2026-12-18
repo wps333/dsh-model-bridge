@@ -193,6 +193,48 @@ function textBlock(text) {
   return { type: 'text', text: typeof text === 'string' ? text : String(text ?? '') };
 }
 
+const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+/**
+ * 取出 OpenAI 内容片段里的图片 URL。只识别 input_image / image_url 两种片段
+ * （Chat 的 image_url 可以是字符串或 { url }）。
+ */
+export function imagePartUrl(part) {
+  if (part === null || typeof part !== 'object') return undefined;
+  if (part.type !== 'input_image' && part.type !== 'image_url') return undefined;
+  const raw = part.image_url ?? part.imageUrl ?? part.url;
+  if (typeof raw === 'string') return raw;
+  if (raw !== null && typeof raw === 'object' && typeof raw.url === 'string') return raw.url;
+  return undefined;
+}
+
+/**
+ * 解析内联图片 data URL（data:image/<type>;base64,...）。
+ * 返回值：合法内联图 → { data, mediaType }；非 data URL（如 http/https 远程 URL）
+ * → undefined（按约定不处理远程 URL）；data URL 非法/类型不支持 → null。
+ */
+export function parseInlineImageDataUrl(value) {
+  if (typeof value !== 'string' || !value.startsWith('data:')) return undefined;
+  const comma = value.indexOf(',');
+  if (comma === -1) return null;
+  const header = value.slice(5, comma).split(';').map((entry) => entry.trim().toLowerCase()).filter(Boolean);
+  const mediaTypeRaw = header[0] ?? '';
+  const isBase64 = header.slice(1).includes('base64');
+  if (!isBase64) return null;
+  const mediaType = mediaTypeRaw === 'image/jpg' ? 'image/jpeg' : mediaTypeRaw;
+  if (!IMAGE_MEDIA_TYPES.has(mediaType)) return null;
+  const base64 = value.slice(comma + 1).replace(/\s+/g, '');
+  if (base64 === '' || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) return null;
+  let data;
+  try {
+    data = Buffer.from(base64, 'base64');
+  } catch {
+    return null;
+  }
+  if (data.length === 0) return null;
+  return { data, mediaType };
+}
+
 /** 取出 wire content 里所有文本；非数组按字符串处理。 */
 function contentToText(content) {
   if (typeof content === 'string') return content;
@@ -206,9 +248,44 @@ function contentToText(content) {
     .join('');
 }
 
-function contentToBlocks(content) {
-  const text = contentToText(content);
-  return text === '' ? [] : [textBlock(text)];
+/**
+ * content → DSH blocks。字符串仍是单个 text 块；数组按原顺序保留图片块
+ * （由 imageBlocks: Map<原始 URL, ImageBlock> 提供已保存附件），其余文本合并。
+ */
+function contentToBlocks(content, imageBlocks = undefined) {
+  if (typeof content === 'string') return content === '' ? [] : [textBlock(content)];
+  if (!Array.isArray(content)) return [];
+  const blocks = [];
+  let text = '';
+  const flushText = () => {
+    if (text !== '') {
+      blocks.push(textBlock(text));
+      text = '';
+    }
+  };
+  for (const part of content) {
+    if (typeof part === 'string') {
+      text += part;
+      continue;
+    }
+    if (part === null || typeof part !== 'object') continue;
+    const url = imagePartUrl(part);
+    if (url !== undefined) {
+      const imageBlock = imageBlocks?.get(url);
+      if (imageBlock !== undefined) {
+        flushText();
+        blocks.push(imageBlock);
+      }
+      continue;
+    }
+    if (typeof part.text === 'string') text += part.text;
+  }
+  flushText();
+  return blocks;
+}
+
+function contentHasImagePart(content) {
+  return Array.isArray(content) && content.some((part) => imagePartUrl(part) !== undefined);
 }
 
 /**
@@ -217,8 +294,8 @@ function contentToBlocks(content) {
  * 为什么必须合在同一条消息里：DSH 的适配器要求 tool-call 与其结果紧邻，
  * 分开写会让上游报「tool result has no matching call」。
  */
-function assistantToDsh(raw, source) {
-  const blocks = contentToBlocks(raw.content);
+function assistantToDsh(raw, source, imageBlocks = undefined) {
+  const blocks = contentToBlocks(raw.content, imageBlocks);
   for (const call of Array.isArray(raw.tool_calls) ? raw.tool_calls : []) {
     const fn = call?.function;
     if (fn === null || fn === undefined) continue;
@@ -245,7 +322,7 @@ function assistantToDsh(raw, source) {
  * OpenAI Chat Completions 的 messages → DSH messages。
  * system/developer 合并成一条 system 提示词（DSH 的 options.system）。
  */
-export function chatMessagesToDsh(rawMessages, source) {
+export function chatMessagesToDsh(rawMessages, source, imageBlocks = undefined) {
   const messages = [];
   const systemParts = [];
   for (const raw of Array.isArray(rawMessages) ? rawMessages : []) {
@@ -256,14 +333,15 @@ export function chatMessagesToDsh(rawMessages, source) {
         systemParts.push(contentToText(raw.content));
         break;
       case 'assistant':
-        messages.push(assistantToDsh(raw, source));
+        messages.push(assistantToDsh(raw, source, imageBlocks));
         break;
       case 'tool': {
         const callId = raw.tool_call_id ?? raw.call_id ?? newId();
+        const toolBlocks = contentToBlocks(raw.content, imageBlocks);
         messages.push({
           id: newId(),
           role: 'tool',
-          content: [textBlock(contentToText(raw.content) || '(no output)')],
+          content: toolBlocks.length === 0 ? [textBlock('(no output)')] : toolBlocks,
           source: { kind: 'tool', callId },
           toolCallId: callId,
         });
@@ -273,7 +351,7 @@ export function chatMessagesToDsh(rawMessages, source) {
         messages.push({
           id: newId(),
           role: 'user',
-          content: contentToBlocks(raw.content),
+          content: contentToBlocks(raw.content, imageBlocks),
           source: { kind: 'user' },
         });
         break;
@@ -292,7 +370,7 @@ export function chatMessagesToDsh(rawMessages, source) {
  * function_call 必须与同一轮的 assistant 文本合成一条消息，否则上游看到
  * 一个没有对应调用的 tool result。
  */
-export function responsesInputToChat(input, instructions) {
+export function responsesInputToChat(input, instructions, imageBlocks = undefined) {
   const messages = [];
   if (typeof instructions === 'string' && instructions !== '') {
     messages.push({ role: 'system', content: instructions });
@@ -313,11 +391,12 @@ export function responsesInputToChat(input, instructions) {
     if (type === 'message' || (type === undefined && item.role !== undefined)) {
       const role = item.role ?? 'user';
       const text = contentToText(item.content);
+      const content = contentHasImagePart(item.content) ? item.content : text;
       if (role === 'assistant') {
-        openAssistant = { role: 'assistant', content: text, tool_calls: [] };
+        openAssistant = { role: 'assistant', content, tool_calls: [] };
         messages.push(openAssistant);
       } else {
-        messages.push({ role: role === 'developer' ? 'system' : role, content: text });
+        messages.push({ role: role === 'developer' ? 'system' : role, content });
         openAssistant = null;
       }
       continue;
@@ -346,10 +425,14 @@ export function responsesInputToChat(input, instructions) {
     }
 
     if (type === 'function_call_output') {
+      const output = item.output;
+      const content = typeof output === 'string'
+        ? output
+        : (Array.isArray(output) && contentHasImagePart(output) ? output : contentToText(output));
       messages.push({
         role: 'tool',
         tool_call_id: item.call_id ?? item.id ?? newId(),
-        content: typeof item.output === 'string' ? item.output : contentToText(item.output),
+        content,
       });
       openAssistant = null;
       continue;
@@ -917,6 +1000,108 @@ export function apply(ctx, rawConfig) {
     return { options, toolAliases: expanded.aliases, tools: expanded.tools };
   }
 
+  /* -------------------------- 图片输入 -------------------------- */
+
+  /**
+   * 把本轮请求里的内联图片（data:image/...;base64）保存成 DSH 附件，返回
+   * Map<原始 data URL, ImageBlock> 供同步的消息转换使用。
+   *
+   * 远程 http(s) URL 按约定不处理（与旧行为一样忽略）；内联图片非法、过大、
+   * 过多时返回明确的 400/413。没有内联图片时不触碰 attachments 服务。
+   */
+  async function saveInlineImages(contents) {
+    const urls = new Set();
+    for (const content of contents) {
+      if (!Array.isArray(content)) continue;
+      for (const part of content) {
+        const url = imagePartUrl(part);
+        if (url !== undefined) urls.add(url);
+      }
+    }
+    if (urls.size === 0) return new Map();
+
+    const parsedUrls = new Map();
+    for (const url of urls) {
+      const parsed = parseInlineImageDataUrl(url);
+      if (parsed === undefined) continue;
+      if (parsed === null) {
+        throw new HttpError(400, 'invalid image data URL; expected data:image/<png|jpeg|webp|gif>;base64,...', 'invalid_request_error');
+      }
+      parsedUrls.set(url, parsed);
+    }
+    if (parsedUrls.size === 0) return new Map();
+
+    const attachments = ctx.get('attachments');
+    if (attachments === undefined) {
+      throw new HttpError(400, 'image input is not supported: attachments service is unavailable', 'invalid_request_error');
+    }
+    let limits;
+    try {
+      limits = attachments.imageLimits;
+    } catch {
+      limits = undefined;
+    }
+    if (limits !== undefined) {
+      for (const content of contents) {
+        if (!Array.isArray(content)) continue;
+        let count = 0;
+        let bytes = 0;
+        for (const part of content) {
+          const url = imagePartUrl(part);
+          if (url === undefined) continue;
+          const parsed = parsedUrls.get(url);
+          if (parsed === undefined) continue;
+          count += 1;
+          bytes += parsed.data.length;
+        }
+        if (Number.isFinite(limits.maxImagesPerMessage) && count > limits.maxImagesPerMessage) {
+          throw new HttpError(400, `too many images in one message (${count}; limit ${limits.maxImagesPerMessage})`, 'invalid_request_error');
+        }
+        if (Number.isFinite(limits.maxMessageImageBytes) && bytes > limits.maxMessageImageBytes) {
+          throw new HttpError(413, `message images too large (${bytes} bytes; limit ${limits.maxMessageImageBytes})`, 'invalid_request_error');
+        }
+      }
+    }
+    const blocks = new Map();
+    for (const [url, parsed] of parsedUrls) {
+      if (limits !== undefined) {
+        if (Number.isFinite(limits.maxImageBytes) && parsed.data.length > limits.maxImageBytes) {
+          throw new HttpError(413, `image too large (${parsed.data.length} bytes; limit ${limits.maxImageBytes})`, 'invalid_request_error');
+        }
+        if (Array.isArray(limits.mediaTypes) && limits.mediaTypes.length > 0 && !limits.mediaTypes.includes(parsed.mediaType)) {
+          throw new HttpError(400, `unsupported image media type "${parsed.mediaType}"`, 'invalid_request_error');
+        }
+      }
+      let ref;
+      try {
+        ref = await attachments.saveImage({ data: parsed.data, mediaType: parsed.mediaType });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new HttpError(400, `image rejected: ${message}`, 'invalid_request_error');
+      }
+      blocks.set(url, { type: 'image', attachment: ref });
+    }
+    return blocks;
+  }
+
+  function chatImageContents(rawMessages) {
+    const values = [];
+    for (const raw of Array.isArray(rawMessages) ? rawMessages : []) {
+      if (raw !== null && typeof raw === 'object' && Array.isArray(raw.content)) values.push(raw.content);
+    }
+    return values;
+  }
+
+  function responsesImageContents(input) {
+    const values = [];
+    for (const item of Array.isArray(input) ? input : []) {
+      if (item === null || typeof item !== 'object') continue;
+      if (Array.isArray(item.content)) values.push(item.content);
+      if (Array.isArray(item.output)) values.push(item.output);
+    }
+    return values;
+  }
+
   /* -------------------------- 工具按需加载 -------------------------- */
 
   /** 工具是否被 `lazyToolsBaseTools` 显式列为始终发送的基础工具。 */
@@ -1150,10 +1335,11 @@ export function apply(ctx, rawConfig) {
 
   async function handleChatCompletions(req, res, body) {
     const route = await resolveModel(body.model);
+    const imageBlocks = await saveInlineImages(chatImageContents(body.messages));
     const { messages, system } = chatMessagesToDsh(body.messages, {
       provider: route.provider,
       model: route.model,
-    });
+    }, imageBlocks);
     if (messages.length === 0) throw new HttpError(400, 'messages must contain at least one entry');
     const { options, toolAliases, tools } = buildOptions(route, body, messages, system);
     const lazyState = config.lazyToolsEnabled
@@ -1315,11 +1501,12 @@ export function apply(ctx, rawConfig) {
 
   async function handleResponses(req, res, body) {
     const route = await resolveModel(body.model);
-    const chatMessages = responsesInputToChat(body.input, body.instructions);
+    const imageBlocks = await saveInlineImages(responsesImageContents(body.input));
+    const chatMessages = responsesInputToChat(body.input, body.instructions, imageBlocks);
     const { messages, system } = chatMessagesToDsh(chatMessages, {
       provider: route.provider,
       model: route.model,
-    });
+    }, imageBlocks);
     if (messages.length === 0) throw new HttpError(400, 'input must contain at least one entry');
     const { options, toolAliases, tools } = buildOptions(route, body, messages, system);
     const lazyState = config.lazyToolsEnabled

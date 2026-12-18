@@ -156,9 +156,11 @@ These are deliberate trade-offs or upstream behaviour, not bugs:
   encrypted private payload and cannot be replayed.
 - **Stateless.** `previous_response_id` / `store` are not supported; every turn
   must resend the full history.
-- **No image support.** `image_url` / `input_image` are treated as empty text, and
-  tool-returned screenshots are not converted to attachments. Image support would
-  need the `attachments` service, which is not wired up.
+- **Image input is inline-only.** `input_image` / `image_url` parts whose URL is a
+  `data:image/...;base64,...` value are saved through the `attachments` service and
+  passed on as DSH image blocks (requires the attachments service). Remote `http(s)`
+  image URLs are ignored and never fetched; image output from tools is not converted
+  to attachments. Whether a model accepts the image is up to its upstream provider.
 - **The catalog has a 30 s cache** (`modelCacheMs`), so a model added in the
   panel can take up to that long to appear.
 

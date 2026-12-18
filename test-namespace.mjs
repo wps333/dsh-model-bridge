@@ -16,6 +16,8 @@ import {
   chatMessagesToDsh,
   functionCallIdentity,
   searchToolsInCatalog,
+  imagePartUrl,
+  parseInlineImageDataUrl,
 } from './index.js';
 
 let passed = 0;
@@ -268,6 +270,51 @@ test('搜索无结果返回空匹配', () => {
   assert.equal(result.matches.length, 0);
   assert.equal(result.total, 0);
   assert.equal(searchToolsInCatalog(tools, aliases, '   ', 10).matches.length, 0);
+});
+
+console.log('\n图片输入转换');
+
+test('解析内联 data URL；远程 URL 不处理；非法 data URL 返回 null', () => {
+  const ok = parseInlineImageDataUrl('data:image/png;base64,aGVsbG8=');
+  assert.equal(ok?.mediaType, 'image/png');
+  assert.deepEqual([...ok.data], [...Buffer.from('hello')]);
+  assert.equal(parseInlineImageDataUrl('data:image/jpg;base64,aGVsbG8=')?.mediaType, 'image/jpeg');
+  assert.equal(parseInlineImageDataUrl('https://example.com/a.png'), undefined);
+  assert.equal(parseInlineImageDataUrl('data:image/svg+xml;base64,aGVsbG8='), null);
+  assert.equal(parseInlineImageDataUrl('data:image/png,raw'), null);
+  assert.equal(parseInlineImageDataUrl('data:image/png;base64,'), null);
+  assert.equal(imagePartUrl({ type: 'input_image', image_url: 'data:image/png;base64,aGVsbG8=' }), 'data:image/png;base64,aGVsbG8=');
+  assert.equal(imagePartUrl({ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }), 'https://example.com/a.png');
+  assert.equal(imagePartUrl({ type: 'text', text: 'hi' }), undefined);
+});
+
+test('Responses 与 Chat 的内联图片转换成 DSH image 块且保留顺序', () => {
+  const url = 'data:image/png;base64,aGVsbG8=';
+  const imageBlock = { type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', bytes: 5, width: 1, height: 1 } };
+  const imageBlocks = new Map([[url, imageBlock]]);
+
+  const chat = chatMessagesToDsh([{
+    role: 'user',
+    content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url } }],
+  }], { provider: 'workbuddy', model: 'glm-5.4' }, imageBlocks);
+  assert.deepEqual(chat.messages[0].content, [{ type: 'text', text: '看图' }, imageBlock]);
+
+  const replay = responsesInputToChat([{
+    type: 'message',
+    role: 'user',
+    content: [{ type: 'input_text', text: '看图' }, { type: 'input_image', image_url: url }],
+  }], undefined, imageBlocks);
+  const dsh = chatMessagesToDsh(replay, { provider: 'workbuddy', model: 'glm-5.4' }, imageBlocks);
+  assert.deepEqual(dsh.messages[0].content, [{ type: 'text', text: '看图' }, imageBlock]);
+});
+
+test('没有图片映射时图片被忽略，文本行为与旧版一致', () => {
+  const url = 'data:image/png;base64,aGVsbG8=';
+  const chat = chatMessagesToDsh([{
+    role: 'user',
+    content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url } }],
+  }], { provider: 'workbuddy', model: 'glm-5.4' });
+  assert.deepEqual(chat.messages[0].content, [{ type: 'text', text: '看图' }]);
 });
 
 /* ------------------------------------------------------------------ */
