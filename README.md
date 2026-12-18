@@ -18,6 +18,27 @@ Codex / cc-switch / OpenAI SDK
 upstream itself.** Every request is handed to `ctx.llm.stream()`, so credentials,
 retry policy, token accounting, and provider adapters all stay inside DSH.
 
+See [docs/DETAIL.md](docs/DETAIL.md) for the technical description (Chinese).
+
+## Features
+
+- OpenAI Chat Completions and Responses APIs with streaming and tool calls.
+- Model catalog with context window, max output limit, and reasoning effort ladders.
+- Reasoning effort defaults: per-model highest rung, with an exclusion list.
+- MCP `namespace` tools from Codex are flattened to `<namespace>__<name>` for DSH and
+  restored to `namespace` + original `name` on Responses `function_call` output; history
+  replay uses the same flattened names.
+- **On-demand tool loading** (optional, `lazyToolsEnabled`): first upstream call sends
+  only base tools + an internal `search_tools`; matched tool definitions are added to
+  later upstream rounds of the same request. `search_tools` never surfaces to Codex.
+- **Inline image input**: Responses `input_image` / Chat `image_url` data URLs are
+  stored through DSH's attachments service and passed on as DSH image blocks.
+  Remote URLs are ignored (never fetched); whether a model accepts images is up to
+  its upstream provider.
+- Settings page in **Settings → Plugins → dsh-model-bridge** (per-provider model
+  checkboxes, reasoning effort, port, prefix, access key) backed by a validated
+  `Config` schema and saved through DSH's config editor.
+
 ## Endpoints
 
 | Method | Path | Purpose |
@@ -29,6 +50,12 @@ retry policy, token accounting, and provider adapters all stay inside DSH.
 
 Model ids look like `dsh/workbuddy/deepseek-v4.1-flash` (`<prefix>/<provider>/<model>`).
 A bare id is also accepted as long as it is unique in the catalog.
+
+`GET /v1/models` returns `id`, `object`, `created`, `owned_by`, `name`,
+`context_length` (current effective window after any provider budget cap),
+`max_output_tokens` when declared, `reasoning_supported_efforts`, and
+`reasoning_default_effort`. The last fields are extensions beyond the minimal
+OpenAI model shape.
 
 ## Install
 
@@ -45,10 +72,9 @@ dsh plugin --profile <profile> add "D:\path\to\dsh-model-bridge"
 ## Configuration
 
 Every default can be overridden in your profile's `cordis.patch.yml`, **or from
-the plugin's own settings page** — open Settings → Plugins → `dsh-model-bridge`.
-The page edits the same values (model exposure, reasoning effort, port, prefix,
-access key) and writes them back through the profile's config editor, so you
-never have to touch YAML by hand.
+the plugin's own settings page**. Config changes take effect after the plugin is
+re-mounted (toggle it off/on in the plugin page, or restart DSH); saving from the
+settings page does this for you.
 
 ```yaml
 - insert:
@@ -65,6 +91,12 @@ never have to touch YAML by hand.
         reasoningEffortExclude: []  # models exempt from 'highest'
         maxBodyBytes: 268435456     # 256 MiB
         modelCacheMs: 30000         # catalog cache TTL
+        # On-demand tool loading (off by default)
+        lazyToolsEnabled: false
+        lazyToolsBaseTools: []      # [] = all non-namespace function tools
+        lazyToolsSearchLimit: 10    # max tools returned by one search
+        lazyToolsMaxSearches: 8     # max search_tools calls per request
+        lazyToolsMaxUpstreamRequests: 8  # max upstream calls per request
 ```
 
 ### The settings page
@@ -77,7 +109,7 @@ what `/v1/models` exposes:
 - Tick only **some** → those exact `<provider>/<model>` ids go into `allowModels`,
   a precise allow-list.
 
-Saving restarts the plugin so the new listening config takes effect.
+The access key can be shown/hidden or regenerated with a random 48-character value.
 
 ### `allowModels` and `allowProviders`
 
@@ -139,11 +171,35 @@ lazyToolsMaxSearches: 8  # max search_tools calls per client request
 lazyToolsMaxUpstreamRequests: 8  # max upstream model calls per client request
 ```
 
-Tools already referenced by history messages are included from the first
-upstream request; tools loaded by a search stay available for later rounds in
-the same request. When a search has no match, the model receives an explicit
-no-result message. Exceeding a search or upstream-round limit produces a clear
-error instead of looping. Namespace flattening/restoration is unchanged.
+- `lazyToolsBaseTools` is an explicit base list when non-empty. Entries match a
+  flattened tool name, a namespace, or `namespace.name` / `namespace/name`.
+  Leaving it empty keeps every non-namespace function tool (so Codex's required
+  plain tools are not excluded).
+- Tools already referenced by history messages are included from the first
+  upstream request; tools loaded by a search stay available for later rounds in
+  the same request.
+- A search with no match returns an explicit no-result message. Exceeding a
+  search or upstream-round limit yields a clear error instead of looping.
+- Search matches tool name, namespace, original child name, and description;
+  multi-word queries require all words to hit. Results are capped by
+  `lazyToolsSearchLimit`.
+- Diagnostic log lines (`lazy-tools ...`) record only counts, character lengths,
+  token usage, and status — never message text, tool arguments, or credentials.
+- Namespace flattening/restoration is unchanged; `search_tools` is a reserved
+  internal name (a real tool with that name would conflict when lazy mode is on).
+
+### Image input
+
+- **Responses**: `input_image` content parts with `image_url` set to a
+  `data:image/<png|jpeg|webp|gif>;base64,...` value.
+- **Chat Completions**: `image_url` content parts whose URL is the same data URL
+  (string URL or `{ "url": "..." }`).
+- Images are saved with DSH's `attachments` service and sent as DSH `image` blocks
+  in message order alongside text. Attachment limits (per-image bytes, images per
+  message, message image bytes, allowed media types) are enforced with clear
+  `400`/`413` errors; the `attachments` service must be available on the host.
+- Remote `http(s)` URLs are **not fetched** and are ignored (same as the previous
+  behavior). Model visual support is up to the upstream provider.
 
 ## Known limitations
 
@@ -156,25 +212,40 @@ These are deliberate trade-offs or upstream behaviour, not bugs:
   encrypted private payload and cannot be replayed.
 - **Stateless.** `previous_response_id` / `store` are not supported; every turn
   must resend the full history.
-- **Image input is inline-only.** `input_image` / `image_url` parts whose URL is a
-  `data:image/...;base64,...` value are saved through the `attachments` service and
-  passed on as DSH image blocks (requires the attachments service). Remote `http(s)`
-  image URLs are ignored and never fetched; image output from tools is not converted
-  to attachments. Whether a model accepts the image is up to its upstream provider.
+- **Images are inline-only.** Only explicit `data:image/...;base64` parts are
+  converted; remote URLs and remote screenshots are not fetched. Tool outputs
+  that carry image parts in a content array use the same conversion, while
+  text-only tool output is left as text. Whether a model sees the image depends
+  on its upstream provider.
+- **On-demand tool loading has boundaries.** It works on flattened function tools
+  (including namespace children) for both endpoints; `custom` tool types remain
+  skipped. If a single model turn mixes `search_tools` with real tool calls, the
+  whole turn is treated as an internal search round and the real calls are not
+  returned to Codex — the model re-decides after receiving search results.
+  Streaming is buffered until the final round so internal searches cannot leak;
+  event order is preserved but the first event arrives later.
 - **The catalog has a 30 s cache** (`modelCacheMs`), so a model added in the
   panel can take up to that long to appear.
 
 ## Self-test
 
 ```bash
-node test.mjs                 # full suite, calls real models
+node test.mjs                 # HTTP integration suite; calls real models
 node test.mjs --no-gen        # protocol and auth only, no model calls
+node test-namespace.mjs       # pure unit tests (requires @deepseek-ai/schemastery)
 node test.mjs --port 8394 --key local-gateway-key
 ```
 
-Covers: auth (3 cases), error routing, malformed JSON, unknown model, non-streaming,
-streaming, tool calls, multi-turn tool round-trips, parallel tool-call index
-uniqueness, and Responses non-streaming / tools / streaming event sequence.
+`test.mjs` covers auth (3 cases), error routing, malformed JSON, unknown model,
+non-streaming, streaming, tool calls, multi-turn tool round-trips, parallel
+tool-call index uniqueness, Responses non-streaming/tools/streaming event
+sequence, namespace MCP tool flattening/restoration, replay, streaming, and
+regular-function-tool regression. Several cases rely on a real model following a
+tool-use prompt, so an occasional model-side miss is possible.
+
+`test-namespace.mjs` covers namespace expansion, plain function tools, history
+replay, identity mapping, tool search (name/namespace/description/limit/no
+result/same-name namespaces), and inline image parsing/conversion (18 checks).
 
 ## Troubleshooting
 
@@ -184,13 +255,15 @@ Logs go to `~/.dsh/dsh-model-bridge.log`:
 tail -20 ~/.dsh/dsh-model-bridge.log
 ```
 
-On startup it logs `listening on http://…` with the auth state, prefix, and
-whitelists. When the catalog refreshes it logs `模型目录已刷新：N 个（...）` —
-**if N is 0, an `allowModels` entry is probably misspelled**, or the provider
-behind it is not signed in.
+On startup it logs `listening on http://…` with the auth state, prefix,
+whitelists, and `lazyTools on|off`. When the catalog refreshes it logs
+`模型目录已刷新：N 个（...）` — **if N is 0, an `allowModels` entry is probably
+misspelled**, or the provider behind it is not signed in.
 
-Config changes only take effect when the plugin is re-mounted: toggle it off and
-on in the plugin page, or restart DSH.
+When lazy tool loading is on, `lazy-tools ...` lines report start/round/search/
+complete/limit with counts, character lengths, token usage, and status only.
+Config changes require toggling the plugin off and on in the plugin page (or
+restarting DSH) unless saved from the settings page.
 
 ## License
 

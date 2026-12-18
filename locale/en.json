@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Local LLM gateway",
-    "description": "Exposes every model registered in DSH over a loopback OpenAI-compatible endpoint (/v1/chat/completions and /v1/responses) for Codex, cc-switch, and other external clients.",
+    "description": "Exposes every model registered in DSH over a loopback OpenAI-compatible endpoint (/v1/chat/completions and /v1/responses) for Codex, cc-switch, and other external clients. Supports streaming, MCP namespace tools, optional on-demand tool loading, inline image input, and a settings page.",
     "detail": "docs/DETAIL.md"
   }
 }

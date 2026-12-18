@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "本地大模型网关",
-    "description": "把 DSH 里已注册的模型暴露成本机 OpenAI 兼容端点（/v1/chat/completions 与 /v1/responses），供 Codex、cc-switch 等外部客户端调用。",
+    "description": "把 DSH 里已注册的模型暴露成本机 OpenAI 兼容端点（/v1/chat/completions 与 /v1/responses），供 Codex、cc-switch 等外部客户端调用。支持流式、MCP namespace 工具、可选按需加载工具、内联图片输入与设置面板。",
     "detail": "docs/DETAIL.md"
   }
 }
