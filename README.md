@@ -121,6 +121,30 @@ it materially increases token usage and latency.
   service beyond loopback, generate a long random value first (the settings page
   has a button for that).
 
+### On-demand tool loading (`lazyToolsEnabled`)
+
+Off by default; when off, the gateway behaves exactly as before. When enabled,
+Codex still sends its full tool list, but the first upstream request only carries
+the base tools plus a bridge-internal `search_tools`. If the model calls
+`search_tools`, the bridge searches the full list locally (tool name, namespace,
+or description), returns the matches to the model, and adds those tool
+definitions to the tools list of the next upstream request. Real tool calls are
+returned to Codex as usual. `search_tools` is never surfaced as a real tool call.
+
+```yaml
+lazyToolsEnabled: true
+lazyToolsBaseTools: []   # [] = all non-namespace function tools; or list flat names / namespaces
+lazyToolsSearchLimit: 10 # max tools returned by one search
+lazyToolsMaxSearches: 8  # max search_tools calls per client request
+lazyToolsMaxUpstreamRequests: 8  # max upstream model calls per client request
+```
+
+Tools already referenced by history messages are included from the first
+upstream request; tools loaded by a search stay available for later rounds in
+the same request. When a search has no match, the model receives an explicit
+no-result message. Exceeding a search or upstream-round limit produces a clear
+error instead of looping. Namespace flattening/restoration is unchanged.
+
 ## Known limitations
 
 These are deliberate trade-offs or upstream behaviour, not bugs:

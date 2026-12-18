@@ -32,3 +32,16 @@
         maxBodyBytes: 268435456
         # Model catalog cache TTL in ms.
         modelCacheMs: 30000
+        # On-demand tool loading (off by default). When on, the first upstream
+        # call carries only the base tools plus a bridge-internal search_tools;
+        # matched tool definitions are added to later upstream requests.
+        lazyToolsEnabled: false
+        # Tools always sent initially: [] = every non-namespace function tool;
+        # non-empty = only matching names/namespaces/<namespace>.<name>.
+        lazyToolsBaseTools: []
+        # Maximum tools returned by one search_tools call.
+        lazyToolsSearchLimit: 10
+        # Maximum search_tools calls per client request.
+        lazyToolsMaxSearches: 8
+        # Maximum upstream model calls per client request (initial + follow-ups).
+        lazyToolsMaxUpstreamRequests: 8

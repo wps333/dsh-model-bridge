@@ -15,6 +15,7 @@ import {
   responsesInputToChat,
   chatMessagesToDsh,
   functionCallIdentity,
+  searchToolsInCatalog,
 } from './index.js';
 
 let passed = 0;
@@ -231,6 +232,42 @@ test('命中映射 → namespace + 原始子工具名；普通工具 → 原名�
   const plain = functionCallIdentity('exec_command', aliases);
   assert.deepEqual(plain, { name: 'exec_command' });
   assert.equal('namespace' in plain, false);
+});
+
+console.log('\n工具搜索（按需加载）');
+
+test('搜索支持工具名、namespace 与描述，并限制返回数量', () => {
+  const { tools, aliases } = expandTools([execTool, cuaNamespace, chromeNamespace]);
+  assert.deepEqual(
+    searchToolsInCatalog(tools, aliases, 'chrome', 10).matches.map((tool) => tool.name),
+    ['mcp__chrome_devtools__list_pages'],
+  );
+  assert.deepEqual(
+    searchToolsInCatalog(tools, aliases, 'cua js', 10).matches.map((tool) => tool.name),
+    ['mcp__cua_repl__js', 'mcp__cua_repl__js_reset'],
+  );
+  const limited = searchToolsInCatalog(tools, aliases, 'cua', 1);
+  assert.equal(limited.matches.length, 1);
+  assert.equal(limited.total, 2);
+  assert.equal(limited.truncated, true);
+});
+
+test('同名工具通过 namespace 区分', () => {
+  const nsA = { type: 'namespace', name: 'mcp__alpha', tools: [{ type: 'function', name: 'run', description: 'alpha runner', parameters: {} }] };
+  const nsB = { type: 'namespace', name: 'mcp__beta', tools: [{ type: 'function', name: 'run', description: 'beta runner', parameters: {} }] };
+  const { tools, aliases } = expandTools([nsA, nsB]);
+  assert.deepEqual(tools.map((tool) => tool.name), ['mcp__alpha__run', 'mcp__beta__run']);
+  const hit = searchToolsInCatalog(tools, aliases, 'mcp__alpha run', 10).matches;
+  assert.deepEqual(hit.map((tool) => tool.name), ['mcp__alpha__run']);
+  assert.equal(hit[0].name === 'mcp__beta__run', false);
+});
+
+test('搜索无结果返回空匹配', () => {
+  const { tools, aliases } = expandTools([execTool, cuaNamespace]);
+  const result = searchToolsInCatalog(tools, aliases, 'no-such-tool-xyz', 10);
+  assert.equal(result.matches.length, 0);
+  assert.equal(result.total, 0);
+  assert.equal(searchToolsInCatalog(tools, aliases, '   ', 10).matches.length, 0);
 });
 
 /* ------------------------------------------------------------------ */

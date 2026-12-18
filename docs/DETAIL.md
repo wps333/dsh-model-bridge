@@ -50,6 +50,13 @@ DSH 里通常同时挂着好几家模型（官方 DeepSeek、WorkBuddy、各种�
 - Codex Responses 的 namespace 工具（MCP server，如 `mcp__cua_repl`、`mcp__chrome_devtools`）
   展开为 `<namespace>__<name>` 的普通 function 工具下发；返回 `function_call` 时还原
   `namespace` + 原始 `name`，历史回放（`function_call` / `function_call_output`）按同一规则拍平
+- `lazyToolsEnabled`（默认关闭）：开启后首次上游请求只发送基础工具 + 内部 `search_tools`；
+  模型搜索命中后把完整定义加入下一轮上游请求的 tools 列表。`search_tools` 的调用与结果在
+  桥接内部消化，不会作为 `function_call` 返回给 Codex；流式下只回放最终轮的上游 chunk，
+  事件顺序不变。历史消息里已调用过的工具会自动带入定义；`lazyToolsBaseTools` 留空时基础工具
+  为所有非 namespace 普通函数工具，非空时只取匹配项（扁平名 / namespace / `namespace.原名`）。
+  搜索 / 上游调用次数受 `lazyToolsSearchLimit`、`lazyToolsMaxSearches`、
+  `lazyToolsMaxUpstreamRequests` 限制；诊断日志只记数量、字符数、token 用量与状态。
 
 **推理档位**
 

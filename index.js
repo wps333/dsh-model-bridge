@@ -38,6 +38,17 @@ const DEFAULTS = {
   // 上面 'highest' 的排除名单，格式 <provider>/<model>。
   // 用来放过那些「默认关思考」或「专门为省钱而存在」的模型。
   reasoningEffortExclude: [],
+  // 工具按需加载：关闭时完全沿用原行为（把全部工具定义发给上游）。
+  lazyToolsEnabled: false,
+  // 首次及后续上游请求都要保留的基础工具。留空 = 所有非 namespace 的普通函数工具；
+  // 非空 = 只发送匹配项（支持扁平名、namespace 名、或 namespace__原名的拆分写法）。
+  lazyToolsBaseTools: [],
+  // search_tools 单次最多返回多少个匹配工具。
+  lazyToolsSearchLimit: 10,
+  // 一次客户端请求内，最多执行多少次 search_tools。
+  lazyToolsMaxSearches: 8,
+  // 一次客户端请求内，最多调用多少次上游模型（含第一次和搜索后的追问）。
+  lazyToolsMaxUpstreamRequests: 8,
 };
 
 /**
@@ -70,6 +81,16 @@ export const Config = Schema.object({
     .description("客户端没传 reasoning_effort 时的默认档位：'' = 交给上游；'highest' = 该模型能到的最高档。"),
   reasoningEffortExclude: Schema.array(Schema.string()).default([])
     .description("不参与 'highest' 的模型，格式 <provider>/<model> 或裸 <model>。"),
+  lazyToolsEnabled: Schema.boolean().default(false)
+    .description('工具按需加载：首次只发送基础工具 + 内部 search_tools，搜索命中后再把完整定义加入后续上游请求。'),
+  lazyToolsBaseTools: Schema.array(Schema.string()).default([])
+    .description('基础工具白名单。留空 = 所有非 namespace 的普通函数工具；非空 = 只发送匹配项（扁平名 / namespace / namespace.原名）。'),
+  lazyToolsSearchLimit: Schema.natural().min(1).max(50).default(10)
+    .description('search_tools 单次最多返回的工具数量。'),
+  lazyToolsMaxSearches: Schema.natural().min(1).max(50).default(8)
+    .description('一次客户端请求内 search_tools 的最大调用次数。'),
+  lazyToolsMaxUpstreamRequests: Schema.natural().min(1).max(50).default(8)
+    .description('一次客户端请求内上游模型调用的最大次数（含首次请求）。'),
 });
 
 const SSE_HEADERS = Object.freeze({
@@ -123,6 +144,22 @@ function normalizeConfig(raw) {
     reasoningEffortExclude: Array.isArray(merged.reasoningEffortExclude)
       ? merged.reasoningEffortExclude.filter((entry) => typeof entry === 'string' && entry !== '')
       : [],
+    lazyToolsEnabled: merged.lazyToolsEnabled === true,
+    lazyToolsBaseTools: Array.isArray(merged.lazyToolsBaseTools)
+      ? merged.lazyToolsBaseTools.filter((entry) => typeof entry === 'string' && entry !== '')
+      : [],
+    lazyToolsSearchLimit: Number.isSafeInteger(merged.lazyToolsSearchLimit)
+      && merged.lazyToolsSearchLimit >= 1 && merged.lazyToolsSearchLimit <= 50
+      ? merged.lazyToolsSearchLimit
+      : DEFAULTS.lazyToolsSearchLimit,
+    lazyToolsMaxSearches: Number.isSafeInteger(merged.lazyToolsMaxSearches)
+      && merged.lazyToolsMaxSearches >= 1 && merged.lazyToolsMaxSearches <= 50
+      ? merged.lazyToolsMaxSearches
+      : DEFAULTS.lazyToolsMaxSearches,
+    lazyToolsMaxUpstreamRequests: Number.isSafeInteger(merged.lazyToolsMaxUpstreamRequests)
+      && merged.lazyToolsMaxUpstreamRequests >= 1 && merged.lazyToolsMaxUpstreamRequests <= 50
+      ? merged.lazyToolsMaxUpstreamRequests
+      : DEFAULTS.lazyToolsMaxUpstreamRequests,
   };
 }
 
@@ -449,6 +486,124 @@ export async function collectStream(stream) {
   return result;
 }
 
+/**
+ * 同 collectStream，但额外保留该轮原始 chunks（流式最终轮要按原事件顺序回放，
+ * 中间轮则整段丢弃，不向 Codex 泄露内部 search_tools 调用）。
+ */
+async function collectRound(stream) {
+  const result = { text: '', reasoning: '', toolCalls: new Map(), usage: undefined, finish: undefined, chunks: [] };
+  for await (const chunk of stream) {
+    if (chunk === null || typeof chunk !== 'object') continue;
+    result.chunks.push(chunk);
+    switch (chunk.type) {
+      case 'text-delta':
+        if (typeof chunk.text === 'string') result.text += chunk.text;
+        break;
+      case 'reasoning-delta':
+        if (typeof chunk.text === 'string') result.reasoning += chunk.text;
+        break;
+      case 'tool-call-delta': {
+        const id = chunk.id ?? newId();
+        const call = result.toolCalls.get(id)
+          ?? { id, type: 'function', function: { name: '', arguments: '' } };
+        if (typeof chunk.name === 'string' && chunk.name !== '') call.function.name = chunk.name;
+        if (typeof chunk.argumentsDelta === 'string') call.function.arguments += chunk.argumentsDelta;
+        result.toolCalls.set(id, call);
+        break;
+      }
+      case 'block-end': {
+        const block = chunk.block;
+        if (block !== null && typeof block === 'object' && block.type === 'tool-call') {
+          const id = block.id ?? newId();
+          result.toolCalls.set(id, {
+            id,
+            type: 'function',
+            function: {
+              name: typeof block.name === 'string' ? block.name : '',
+              arguments: typeof block.arguments === 'string'
+                ? block.arguments
+                : JSON.stringify(block.arguments ?? {}),
+            },
+          });
+        }
+        break;
+      }
+      case 'usage':
+        result.usage = chunk.usage;
+        break;
+      case 'finish':
+        result.finish = chunk.reason;
+        break;
+      default:
+        break;
+    }
+  }
+  result.toolCalls = [...result.toolCalls.values()];
+  return result;
+}
+
+/** 多轮上游 usage 累加：只对 number 字段求和，其余字段保持结构。 */
+function addUsage(total, next) {
+  if (next === null || typeof next !== 'object') return total;
+  if (total === null || typeof total !== 'object') return { ...next };
+  const sum = { ...total };
+  for (const key of Object.keys(next)) {
+    if (typeof next[key] === 'number') sum[key] = (typeof sum[key] === 'number' ? sum[key] : 0) + next[key];
+    else if (sum[key] === undefined) sum[key] = next[key];
+  }
+  return sum;
+}
+
+/** 工具定义的 JSON 字符数，只用于诊断日志（不记录内容）。 */
+function toolDefsChars(tools) {
+  try {
+    return JSON.stringify(tools ?? []).length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * 在完整工具目录里搜索：支持工具名、namespace、原始名、描述，多个词须全部命中。
+ * limit 限制单次返回数量；total 是未截断前的命中总数。
+ */
+export function searchToolsInCatalog(tools, toolAliases, query, limit) {
+  const tokens = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return { matches: [], total: 0, truncated: false };
+  const matched = [];
+  for (const tool of tools ?? []) {
+    const alias = toolAliases.get(tool.name);
+    const haystack = [
+      tool.name,
+      alias?.namespace ?? '',
+      alias?.name ?? '',
+      tool.description ?? '',
+    ].join('\n').toLowerCase();
+    if (tokens.every((token) => haystack.includes(token))) matched.push(tool);
+  }
+  const picked = matched.slice(0, limit);
+  return { matches: picked, total: matched.length, truncated: matched.length > picked.length };
+}
+
+/** 桥接内部的 search_tools 工具定义（DSH 工具形状；不是 Codex 的真实工具）。 */
+export const SEARCH_TOOLS_NAME = 'search_tools';
+
+function searchToolsDefinition() {
+  return {
+    name: SEARCH_TOOLS_NAME,
+    description: 'Search the full tool catalog for additional tools (for example MCP tools) that are not currently loaded. '
+      + 'Provide a query matching a tool name, namespace, or description. Matching tool definitions become available in the tools list on the next turn.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Tool name, namespace, or description keywords to search for.' },
+        limit: { type: 'integer', description: 'Maximum number of tools to return.' },
+      },
+      required: ['query'],
+    },
+  };
+}
+
 /** DSH usage → OpenAI usage。缓存命中两个字段名都写，客户端才不会显示成 0。 */
 function usageToOpenAI(usage) {
   if (usage === null || typeof usage !== 'object') return undefined;
@@ -759,7 +914,214 @@ export function apply(ctx, rawConfig) {
     // 返回 alias 表给 Responses 输出把拍平名还原成 namespace + 原始子工具名。
     const expanded = expandTools(body.tools);
     if (expanded.tools !== undefined) options.tools = expanded.tools;
-    return { options, toolAliases: expanded.aliases };
+    return { options, toolAliases: expanded.aliases, tools: expanded.tools };
+  }
+
+  /* -------------------------- 工具按需加载 -------------------------- */
+
+  /** 工具是否被 `lazyToolsBaseTools` 显式列为始终发送的基础工具。 */
+  function isExplicitBaseTool(tool, toolAliases, configured) {
+    const alias = toolAliases.get(tool.name);
+    for (const entry of configured) {
+      if (entry === tool.name) return true;
+      if (alias !== undefined) {
+        if (entry === alias.namespace) return true;
+        if (entry === `${alias.namespace}.${alias.name}` || entry === `${alias.namespace}/${alias.name}`) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 为一次客户端请求建立按需加载状态。
+   *
+   * 基础工具规则：
+   *   · lazyToolsBaseTools 留空 → 所有非 namespace 的普通函数工具（不误伤 Codex 必需工具）
+   *   · 非空 → 只发送匹配项（支持扁平名、namespace、namespace.原名、namespace/原名）
+   * 历史消息里已经出现过的 tool-call 对应工具，会在首轮就带上定义（回放需要）。
+   */
+  function createLazyToolState(fullTools, toolAliases, messages, route) {
+    if (!Array.isArray(fullTools) || fullTools.length === 0) return undefined;
+    const byName = new Map();
+    for (const tool of fullTools) if (!byName.has(tool.name)) byName.set(tool.name, tool);
+    const configured = config.lazyToolsBaseTools;
+    const active = [];
+    const activeNames = new Set();
+    const addTool = (tool) => {
+      if (tool === undefined || activeNames.has(tool.name)) return;
+      activeNames.add(tool.name);
+      active.push(tool);
+    };
+    for (const tool of fullTools) {
+      const isNamespaced = toolAliases.has(tool.name);
+      if (configured.length > 0) {
+        if (isExplicitBaseTool(tool, toolAliases, configured)) addTool(tool);
+      } else if (!isNamespaced) {
+        addTool(tool);
+      }
+    }
+    for (const message of messages) {
+      if (message === null || typeof message !== 'object' || !Array.isArray(message.content)) continue;
+      for (const block of message.content) {
+        if (block === null || typeof block !== 'object' || block.type !== 'tool-call') continue;
+        if (typeof block.name === 'string' && byName.has(block.name)) addTool(byName.get(block.name));
+      }
+    }
+    return { fullTools, toolAliases, byName, active, activeNames, route };
+  }
+
+  /**
+   * 执行一次内部 search_tools 调用。返回给模型的结果文本，并把命中的工具定义
+   * 加入 active（下一轮上游请求的 tools 会带上它们）。
+   * 结果只包含名称/namespace/描述；完整参数定义通过 tools 列表下发，不塞进文本。
+   */
+  function runInternalSearch(rawArguments, state) {
+    let args;
+    try {
+      args = JSON.parse(typeof rawArguments === 'string' && rawArguments !== '' ? rawArguments : '{}');
+    } catch {
+      return { text: JSON.stringify({ error: 'search_tools arguments must be valid JSON, e.g. {"query":"chrome"}.' }), status: 'bad_args', returned: 0, added: 0 };
+    }
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+      return { text: JSON.stringify({ error: 'search_tools arguments must be a JSON object with a non-empty "query".' }), status: 'bad_args', returned: 0, added: 0 };
+    }
+    const query = typeof args.query === 'string' ? args.query.trim() : '';
+    if (query === '') {
+      return { text: JSON.stringify({ error: 'search_tools requires a non-empty "query" string (tool name, namespace, or description keywords).' }), status: 'bad_args', returned: 0, added: 0 };
+    }
+    const configuredLimit = config.lazyToolsSearchLimit;
+    const requestedLimit = Number.isSafeInteger(args.limit) && args.limit > 0 ? args.limit : configuredLimit;
+    const limit = Math.max(1, Math.min(configuredLimit, requestedLimit));
+    const result = searchToolsInCatalog(state.fullTools, state.toolAliases, query, limit);
+    const before = state.active.length;
+    const toolsOut = result.matches.map((tool) => {
+      const alias = state.toolAliases.get(tool.name);
+      const wasActive = state.activeNames.has(tool.name);
+      if (!wasActive) {
+        state.activeNames.add(tool.name);
+        state.active.push(tool);
+      }
+      return {
+        name: tool.name,
+        namespace: alias === undefined ? null : alias.namespace,
+        originalName: alias === undefined ? null : alias.name,
+        description: tool.description ?? '',
+        alreadyLoaded: wasActive,
+      };
+    });
+    const output = {
+      query,
+      returned: toolsOut.length,
+      totalMatches: result.total,
+      truncated: result.truncated,
+      tools: toolsOut,
+    };
+    if (toolsOut.length === 0) {
+      output.message = 'No tools matched this query. Try a different tool name, namespace, or description keyword.';
+    }
+    return {
+      text: JSON.stringify(output),
+      status: toolsOut.length === 0 ? 'miss' : 'hit',
+      returned: toolsOut.length,
+      added: state.active.length - before,
+    };
+  }
+
+  /**
+   * 跑完整的上游调用流程：按需加载开启时，把模型对 search_tools 的调用在内部消化，
+   * 回填 assistant 的 tool-call 与 tool 结果消息，并把命中的工具定义加入下一轮 tools；
+   * 直到某一轮不再出现 search_tools，该轮即最终响应（原文 chunk 保留给流式回放）。
+   * 关闭时只跑一轮，行为与改造前完全一致。
+   */
+  async function runUpstreamRounds(baseOptions, lazyState) {
+    if (lazyState === undefined) return collectRound(ctx.llm.stream(baseOptions));
+
+    const route = lazyState.route;
+    let messages = [...baseOptions.messages];
+    let accumulatedUsage;
+    const maxRounds = config.lazyToolsMaxUpstreamRequests;
+    const maxSearches = config.lazyToolsMaxSearches;
+    const searchDef = searchToolsDefinition();
+    log(`lazy-tools start: totalTools=${lazyState.fullTools.length} baseTools=${lazyState.active.length} totalChars=${toolDefsChars(lazyState.fullTools)}`);
+
+    let rounds = 0;
+    let searches = 0;
+    for (;;) {
+      if (rounds >= maxRounds) {
+        log(`lazy-tools limit: rounds=${rounds} searches=${searches} status=upstream_limit`);
+        throw new HttpError(502, `lazy tools: upstream request limit (${maxRounds}) reached`, 'lazy_tools_limit_error', NO_RETRY_HEADERS);
+      }
+      rounds += 1;
+      const toolsForRound = [...lazyState.active, searchDef];
+      const roundOptions = { ...baseOptions, messages, tools: toolsForRound };
+      const round = await collectRound(ctx.llm.stream(roundOptions));
+      if (round.usage !== undefined) accumulatedUsage = addUsage(accumulatedUsage, round.usage);
+      log(`lazy-tools round=${rounds}: tools=${toolsForRound.length} toolChars=${toolDefsChars(toolsForRound)} inputTokens=${round.usage?.inputTokens ?? 0} outputTokens=${round.usage?.outputTokens ?? 0} status=${round.finish?.kind ?? 'none'}`);
+
+      if (failureOf(round.finish) !== undefined) {
+        // 失败轮如果已经产生了内部 search_tools 的调用片段，也要从最终回放中剔除，
+        // 不能把它当成真实 function_call 暴露给 Codex。
+        const searchIds = new Set(
+          round.toolCalls.filter((call) => call.function.name === SEARCH_TOOLS_NAME).map((call) => call.id),
+        );
+        if (searchIds.size > 0) {
+          round.toolCalls = round.toolCalls.filter((call) => !searchIds.has(call.id));
+          round.chunks = round.chunks.filter((chunk) => {
+            if (chunk === null || typeof chunk !== 'object') return true;
+            if (chunk.type === 'tool-call-delta' && searchIds.has(chunk.id)) return false;
+            if (chunk.type === 'block-end' && searchIds.has(chunk.block?.id)) return false;
+            return true;
+          });
+        }
+        round.usage = accumulatedUsage;
+        log(`lazy-tools error: rounds=${rounds} searches=${searches} status=upstream_error`);
+        return round;
+      }
+      const searchCalls = round.toolCalls.filter((call) => call.function.name === SEARCH_TOOLS_NAME);
+      if (searchCalls.length === 0) {
+        round.usage = accumulatedUsage;
+        log(`lazy-tools complete: rounds=${rounds} searches=${searches} realToolCalls=${round.toolCalls.length} status=ok`);
+        return round;
+      }
+
+      const assistantBlocks = [];
+      const toolMessages = [];
+      for (const call of searchCalls) {
+        const callArguments = typeof call.function.arguments === 'string' ? call.function.arguments : JSON.stringify(call.function.arguments ?? {});
+        let resultText;
+        if (searches >= maxSearches) {
+          resultText = JSON.stringify({
+            error: `search_tools limit reached (${maxSearches}) for this request. Use tools already loaded or answer with the information you have.`,
+          });
+          log(`lazy-tools search: searches=${searches} status=search_limit`);
+        } else {
+          searches += 1;
+          const searchResult = runInternalSearch(callArguments, lazyState);
+          resultText = searchResult.text;
+          log(`lazy-tools search #${searches}: argsChars=${callArguments.length} returned=${searchResult.returned} added=${searchResult.added} status=${searchResult.status}`);
+        }
+        assistantBlocks.push({ type: 'tool-call', id: call.id, name: SEARCH_TOOLS_NAME, arguments: callArguments });
+        toolMessages.push({
+          id: newId(),
+          role: 'tool',
+          content: [textBlock(resultText)],
+          source: { kind: 'tool', callId: call.id },
+          toolCallId: call.id,
+        });
+      }
+      // 中间轮只回填 search_tools 的调用与结果；若同轮还有真实工具调用，
+      // 不返回给 Codex，模型会在收到搜索结果后的下一轮重新决定。
+      messages = [
+        ...messages,
+        {
+          id: newId(),
+          role: 'assistant',
+          content: assistantBlocks,
+          source: { kind: 'model', provider: route.provider, model: route.model },
+        },
+        ...toolMessages,
+      ];
+    }
   }
 
   /* -------------------------- Endpoint: /v1/models -------------------------- */
@@ -793,13 +1155,16 @@ export function apply(ctx, rawConfig) {
       model: route.model,
     });
     if (messages.length === 0) throw new HttpError(400, 'messages must contain at least one entry');
-    const { options } = buildOptions(route, body, messages, system);
+    const { options, toolAliases, tools } = buildOptions(route, body, messages, system);
+    const lazyState = config.lazyToolsEnabled
+      ? createLazyToolState(tools, toolAliases, messages, route)
+      : undefined;
     const stream = body.stream === true;
     const id = `chatcmpl-${newId().replaceAll('-', '').slice(0, 24)}`;
     const created = Math.floor(Date.now() / 1000);
 
     if (!stream) {
-      const collected = await collectStream(ctx.llm.stream(options));
+      const collected = await runUpstreamRounds(options, lazyState);
       const failure = failureOf(collected.finish);
       if (failure !== undefined) {
         throw new HttpError(502, `${failure.message} (${failure.code})`, 'upstream_error', NO_RETRY_HEADERS);
@@ -833,6 +1198,10 @@ export function apply(ctx, rawConfig) {
     }
 
     // ---- 流式 ----
+    let lazyFinalRound;
+    if (lazyState !== undefined) {
+      lazyFinalRound = await runUpstreamRounds(options, lazyState);
+    }
     res.writeHead(200, SSE_HEADERS);
     const write = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
     const base = { id, object: 'chat.completion.chunk', created, model: route.wireId };
@@ -844,7 +1213,8 @@ export function apply(ctx, rawConfig) {
     const toolCallIndexes = new Map();
     const usage = { input: 0, output: 0, cached: undefined, total: undefined };
 
-    for await (const chunk of ctx.llm.stream(options)) {
+    const chunkSource = lazyFinalRound !== undefined ? lazyFinalRound.chunks : ctx.llm.stream(options);
+    for await (const chunk of chunkSource) {
       if (chunk === null || typeof chunk !== 'object') continue;
       switch (chunk.type) {
         case 'text-delta':
@@ -890,6 +1260,14 @@ export function apply(ctx, rawConfig) {
         default:
           break;
       }
+    }
+
+    if (lazyFinalRound !== undefined && lazyFinalRound.usage !== undefined) {
+      const aggregate = lazyFinalRound.usage;
+      usage.input = aggregate.inputTokens ?? usage.input;
+      usage.output = aggregate.outputTokens ?? usage.output;
+      usage.cached = aggregate.cacheReadTokens ?? usage.cached;
+      usage.total = aggregate.totalTokens ?? usage.total;
     }
 
     const failure = failureOf(finish);
@@ -943,13 +1321,16 @@ export function apply(ctx, rawConfig) {
       model: route.model,
     });
     if (messages.length === 0) throw new HttpError(400, 'input must contain at least one entry');
-    const { options, toolAliases } = buildOptions(route, body, messages, system);
+    const { options, toolAliases, tools } = buildOptions(route, body, messages, system);
+    const lazyState = config.lazyToolsEnabled
+      ? createLazyToolState(tools, toolAliases, messages, route)
+      : undefined;
     const stream = body.stream === true;
     const responseIdValue = `resp_${newId().replaceAll('-', '').slice(0, 24)}`;
     const created = Math.floor(Date.now() / 1000);
 
     if (!stream) {
-      const collected = await collectStream(ctx.llm.stream(options));
+      const collected = await runUpstreamRounds(options, lazyState);
       const failure = failureOf(collected.finish);
       if (failure !== undefined) {
         throw new HttpError(502, `${failure.message} (${failure.code})`, 'upstream_error', NO_RETRY_HEADERS);
@@ -986,6 +1367,12 @@ export function apply(ctx, rawConfig) {
     }
 
     // ---- 流式 ----
+    let lazyFinalRound;
+    if (lazyState !== undefined) {
+      // 中间轮（模型只调 search_tools）整段在内部消化；最终轮的 chunks 保留，
+      // 下面按既有事件顺序回放给 Codex。
+      lazyFinalRound = await runUpstreamRounds(options, lazyState);
+    }
     res.writeHead(200, SSE_HEADERS);
     let sequence = 0;
     const emit = (type, payload) => {
@@ -1041,7 +1428,8 @@ export function apply(ctx, rawConfig) {
       return state;
     };
 
-    for await (const chunk of ctx.llm.stream(options)) {
+    const chunkSource = lazyFinalRound !== undefined ? lazyFinalRound.chunks : ctx.llm.stream(options);
+    for await (const chunk of chunkSource) {
       if (chunk === null || typeof chunk !== 'object') continue;
       switch (chunk.type) {
         case 'text-delta':
@@ -1105,6 +1493,20 @@ export function apply(ctx, rawConfig) {
         default:
           break;
       }
+    }
+
+    if (lazyFinalRound !== undefined && lazyFinalRound.usage !== undefined) {
+      // 流式只回放了最终轮，usage 用内部多轮累加值覆盖成一次请求的总用量。
+      const aggregate = lazyFinalRound.usage;
+      usage = {
+        ...usage,
+        ...(aggregate.inputTokens === undefined ? {} : { inputTokens: aggregate.inputTokens }),
+        ...(aggregate.outputTokens === undefined ? {} : { outputTokens: aggregate.outputTokens }),
+        ...(aggregate.totalTokens === undefined ? {} : { totalTokens: aggregate.totalTokens }),
+        ...(aggregate.cacheReadTokens === undefined ? {} : { cacheReadTokens: aggregate.cacheReadTokens }),
+        ...(aggregate.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: aggregate.cacheWriteTokens }),
+        ...(aggregate.reasoningTokens === undefined ? {} : { reasoningTokens: aggregate.reasoningTokens }),
+      };
     }
 
     if (textItem !== undefined) {
@@ -1224,6 +1626,11 @@ export function apply(ctx, rawConfig) {
         modelCacheMs: config.modelCacheMs,
         defaultReasoningEffort: config.defaultReasoningEffort,
         reasoningEffortExclude: config.reasoningEffortExclude,
+        lazyToolsEnabled: config.lazyToolsEnabled,
+        lazyToolsBaseTools: config.lazyToolsBaseTools,
+        lazyToolsSearchLimit: config.lazyToolsSearchLimit,
+        lazyToolsMaxSearches: config.lazyToolsMaxSearches,
+        lazyToolsMaxUpstreamRequests: config.lazyToolsMaxUpstreamRequests,
       },
       exposedCount: catalog.length,
       totalCount: providers.reduce((sum, p) => sum + p.models.length, 0),
@@ -1362,6 +1769,8 @@ export function apply(ctx, rawConfig) {
     const ALLOWED = new Set([
       'host', 'port', 'apiKey', 'groupPrefix', 'allowProviders', 'allowModels',
       'maxBodyBytes', 'modelCacheMs', 'defaultReasoningEffort', 'reasoningEffortExclude',
+      'lazyToolsEnabled', 'lazyToolsBaseTools', 'lazyToolsSearchLimit', 'lazyToolsMaxSearches',
+      'lazyToolsMaxUpstreamRequests',
     ]);
 
     const patch = {};
@@ -1448,7 +1857,8 @@ export function apply(ctx, rawConfig) {
         + `allowProviders ${config.allowProviders.length === 0 ? 'all' : config.allowProviders.join(',')}, `
         + `allowModels ${config.allowModels.length === 0 ? 'all' : config.allowModels.join(',')}, `
         + `defaultReasoningEffort ${config.defaultReasoningEffort === '' ? 'upstream' : config.defaultReasoningEffort}`
-        + `${config.reasoningEffortExclude.length === 0 ? '' : ` (exclude ${config.reasoningEffortExclude.join(',')})`})`);
+        + `${config.reasoningEffortExclude.length === 0 ? '' : ` (exclude ${config.reasoningEffortExclude.join(',')})`}, `
+        + `lazyTools ${config.lazyToolsEnabled ? 'on' : 'off'})`);
     });
     return () => {
       server.off('error', onError);
